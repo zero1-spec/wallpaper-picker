@@ -34,6 +34,7 @@ internal sealed class WalldContext : ApplicationContext
     private readonly ToolStripMenuItem _currentMenu = new("C&urrent wallpaper");
     private readonly ToolStripMenuItem _dailyItem = new("Wallpaper of the &day (Bing)");
     private readonly ToolStripMenuItem _wallhavenItem = new("Wallhaven &wallpapers");
+    private readonly ToolStripMenuItem _wallhavenNextItem = new("Wallhaven: next wallpaper");
     private readonly IntPtr _trayIconHandle; // owned by us, not by the Icon wrapper
     private readonly DailyWallpaperService _daily;
     private readonly WeatherService _weather;
@@ -92,6 +93,7 @@ internal sealed class WalldContext : ApplicationContext
         _currentMenu.DropDownItems.Add("(loading)"); // makes the submenu arrow show before first open
         _dailyItem.Click += (_, _) => ToggleDailyWallpaper();
         _wallhavenItem.Click += (_, _) => ToggleWallhavenWallpaper();
+        _wallhavenNextItem.Click += (_, _) => _router.Execute(IpcCommand.WallhavenNext);
         _findDuplicatesItem.Click += (_, _) => FindDuplicates();
         _liveWallpaperSetItem.Click += (_, _) => SetLiveWallpaperFromDialog();
         _liveWallpaperStopItem.Click += (_, _) => _router.Execute(IpcCommand.VideoStop);
@@ -402,6 +404,7 @@ internal sealed class WalldContext : ApplicationContext
             _autoChangeItem,
             _dailyItem,
             _wallhavenItem,
+            _wallhavenNextItem,
             new ToolStripMenuItem("Check for &updates...", null, (_, _) => _update.CheckForUpdatesNow()),
             new ToolStripSeparator(),
             new ToolStripMenuItem("Se&ttings...", null, (_, _) => ShowSettings()),
@@ -646,19 +649,25 @@ internal sealed class WalldContext : ApplicationContext
         Balloon(string.IsNullOrWhiteSpace(copyright) ? title : $"{title}\n{copyright}", ToolTipIcon.Info, "Wallpaper of the day");
     }
 
-    /// <summary>Applies a freshly downloaded Wallhaven wallpaper (respects Smart Pause).</summary>
-    public void ApplyWallhavenWallpaper(string path, string resolution)
+    /// <summary>
+    /// Applies a freshly downloaded Wallhaven wallpaper. Timer-driven applies respect Smart Pause;
+    /// a manual "Wallhaven: next" passes <paramref name="force"/> = true because the user asked for it.
+    /// </summary>
+    public void ApplyWallhavenWallpaper(string path, string resolution, bool force = false)
     {
         if (_shutdownStarted || !_config.WallhavenEnabled)
         {
             return;
         }
 
-        var (skip, reason) = SmartPause.ShouldSkipTick(_config);
-        if (skip)
+        if (!force)
         {
-            SimpleLogger.Info($"wallhaven: apply skipped ({reason})");
-            return;
+            var (skip, reason) = SmartPause.ShouldSkipTick(_config);
+            if (skip)
+            {
+                SimpleLogger.Info($"wallhaven: apply skipped ({reason})");
+                return;
+            }
         }
 
         if (!_engine.ApplyPath(path))
@@ -696,6 +705,34 @@ internal sealed class WalldContext : ApplicationContext
         _daily.Reconfigure();
         UpdateTrayState();
         SimpleLogger.Info($"wallpaper of the day {(_config.DailyWallpaperEnabled ? "enabled" : "disabled")}");
+    }
+
+    /// <summary>Tray / CLI "Wallhaven: next": fetches a fresh Wallhaven wallpaper now and applies it.</summary>
+    public void WallhavenNext()
+    {
+        if (_shutdownStarted)
+        {
+            return;
+        }
+
+        _ = WallhavenNextAsync();
+    }
+
+    private async Task WallhavenNextAsync()
+    {
+        try
+        {
+            var (applied, message) = await _wallhaven.NextAsync();
+            if (!applied)
+            {
+                // On success ApplyWallhavenWallpaper already shows its own balloon.
+                RunOnUiThread(() => Balloon(message, ToolTipIcon.Info, "Wallhaven"));
+            }
+        }
+        catch (Exception ex)
+        {
+            SimpleLogger.Error("wallhaven: next failed", ex);
+        }
     }
 
     private void ToggleWallhavenWallpaper()
@@ -980,6 +1017,7 @@ internal sealed class WalldContext : ApplicationContext
         _dailyItem.Checked = _config.DailyWallpaperEnabled;
         _wallhavenItem.Checked = _config.WallhavenEnabled;
         _wallhavenItem.Text = "Wallhaven wallpapers";
+        _wallhavenNextItem.Enabled = _config.WallhavenEnabled;
         RebuildThemesMenu();
     }
 

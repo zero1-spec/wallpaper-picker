@@ -26,10 +26,11 @@ public static class IpcCommand
     public const string Video = "video";
     public const string VideoStop = "video-stop";
     public const string Quit = "quit";
+    public const string WallhavenNext = "wallhaven-next";
 
     public static readonly string[] All =
     {
-        Open, Next, Prev, Random, Pause, Resume, TogglePause, Set, Video, VideoStop, Quit,
+        Open, Next, Prev, Random, Pause, Resume, TogglePause, Set, Video, VideoStop, Quit, WallhavenNext,
     };
 
     public static bool IsKnown(string command) => All.Contains(command, StringComparer.Ordinal);

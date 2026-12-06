@@ -64,6 +64,10 @@ internal sealed class CommandRouter(WalldContext owner)
                 owner.StopLiveWallpaper();
                 break;
 
+            case IpcCommand.WallhavenNext:
+                owner.WallhavenNext();
+                break;
+
             case IpcCommand.Quit:
                 owner.Shutdown();
                 break;

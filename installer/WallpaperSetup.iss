@@ -1,8 +1,8 @@
-; WallpaperSuite Inno Setup 6 installer script
+﻿; WallpaperSuite Inno Setup 6 installer script
 ; Build: iscc installer\WallpaperSetup.iss
 
 #define MyAppName "WallpaperSuite"
-#define MyAppVersion "0.8.0"
+#define MyAppVersion "0.9.0"
 #define MyAppPublisher "WallpaperSuite"
 #define MyAppExeName "walld.exe"
 

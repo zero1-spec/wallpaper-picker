@@ -20,6 +20,7 @@ internal sealed class WallhavenWallpaperService : IDisposable
     private const string WallhavenHost = "https://wallhaven.cc";
     private const string ImageHost = "w.wallhaven.cc";
     private const int KeepFiles = 60;
+    private const int NextMaxPages = 3; // "Wallhaven: next" looks at up to 3 result pages for an unseen image
     private const long MaxBytes = 25L * 1024 * 1024; // 25 MB
     private static readonly TimeSpan FirstCheckDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CheckInterval = TimeSpan.FromHours(4);
@@ -146,6 +147,119 @@ internal sealed class WallhavenWallpaperService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Manual "Wallhaven: next": fetches a fresh, not-yet-downloaded wallpaper right now (random pick among
+    /// the unseen results) and applies it. Only works while the source is enabled (no network otherwise).
+    /// Returns whether a wallpaper was applied plus a message for the user.
+    /// </summary>
+    public async Task<(bool Applied, string Message)> NextAsync()
+    {
+        if (_disposed)
+        {
+            return (false, "Wallpaper source is shut down.");
+        }
+
+        if (!_owner.Config.WallhavenEnabled)
+        {
+            return (false, "Turn on \"Wallhaven wallpapers\" first (tray menu or Settings > General).");
+        }
+
+        if (_busy)
+        {
+            return (false, "Already fetching a wallpaper, please wait a moment.");
+        }
+
+        _busy = true;
+        try
+        {
+            return await FetchRandomNewAsync();
+        }
+        catch (HttpRequestException ex)
+        {
+            SimpleLogger.Warn($"wallhaven: next failed ({ex.Message})");
+            return (false, $"Request failed: {ex.Message}");
+        }
+        catch (TaskCanceledException)
+        {
+            SimpleLogger.Warn("wallhaven: next timed out");
+            return (false, "Request timed out.");
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException)
+        {
+            SimpleLogger.Warn($"wallhaven: next failed ({ex.GetType().Name}: {ex.Message})");
+            return (false, $"Wallhaven error: {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            SimpleLogger.Error("wallhaven: next unexpected failure", ex);
+            return (false, $"Error: {ex.Message}");
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    /// <summary>Searches up to <see cref="NextMaxPages"/> pages, picks a random unseen image, downloads and applies it.</summary>
+    private async Task<(bool Applied, string Message)> FetchRandomNewAsync()
+    {
+        _http ??= CreateClient();
+        Directory.CreateDirectory(AppPaths.WallhavenDir);
+
+        for (int page = 1; page <= NextMaxPages; page++)
+        {
+            string json = await _http.GetStringAsync(BuildUrl(_owner.Config, page));
+
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
+            {
+                throw new InvalidDataException("unexpected Wallhaven response (missing data array)");
+            }
+
+            var candidates = new List<(string Id, string Url, string Ext, string Resolution)>();
+            foreach (JsonElement item in data.EnumerateArray())
+            {
+                string id = item.TryGetProperty("id", out JsonElement idEl) ? idEl.GetString() ?? "" : "";
+                if (id.Length == 0 || IsSaved(id))
+                {
+                    continue;
+                }
+
+                string image = GetImageUrl(item, out string ext);
+                if (ext.Length == 0)
+                {
+                    continue;
+                }
+
+                string resolution = item.TryGetProperty("resolution", out JsonElement rEl) ? rEl.GetString() ?? "" : "";
+                candidates.Add((id, image, ext, resolution));
+            }
+
+            if (candidates.Count == 0)
+            {
+                continue; // everything on this page is already downloaded; try the next page
+            }
+
+            var pick = candidates[Random.Shared.Next(candidates.Count)];
+            string stamp = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            string target = Path.Combine(AppPaths.WallhavenDir, $"{stamp}_wh_{pick.Id}{pick.Ext}");
+
+            await DownloadAsync(pick.Url, target);
+            Cleanup();
+
+            if (_disposed || !_owner.Config.WallhavenEnabled)
+            {
+                return (false, $"Downloaded wallpaper {pick.Id}; source is now off.");
+            }
+
+            SimpleLogger.Info($"wallhaven: next -> downloaded {pick.Id} ({pick.Resolution})");
+            _owner.RunOnUiThread(() => _owner.ApplyWallhavenWallpaper(target, pick.Resolution, force: true));
+            return (true, $"Applied wallpaper {pick.Id} ({pick.Resolution}).");
+        }
+
+        return (false, "No new wallpaper found. Try another keyword or sorting \"random\" in Settings > General.");
+    }
+
     private async Task RunCheckAsync()
     {
         if (_busy || _disposed || !_owner.Config.WallhavenEnabled)
@@ -231,7 +345,7 @@ internal sealed class WallhavenWallpaperService : IDisposable
     }
 
     /// <summary>Builds the Wallhaven search URL from the current config.</summary>
-    private static string BuildUrl(AppConfig config)
+    private static string BuildUrl(AppConfig config, int page = 1)
     {
         string categories = AppConfig.WallhavenCategoryCodes(config.WallhavenCategory);
         string sorting = config.WallhavenSorting is ("toplist" or "random" or "views" or "favorites" or "date_added")
@@ -245,6 +359,11 @@ internal sealed class WallhavenWallpaperService : IDisposable
         if (!string.IsNullOrWhiteSpace(config.WallhavenQuery))
         {
             sb.Append("&q=").Append(Uri.EscapeDataString(config.WallhavenQuery.Trim()));
+        }
+
+        if (page > 1)
+        {
+            sb.Append("&page=").Append(page.ToString(CultureInfo.InvariantCulture));
         }
 
         return sb.ToString();

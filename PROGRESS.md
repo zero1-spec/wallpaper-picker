@@ -417,7 +417,7 @@ Run `dotnet build WallpaperSuite.sln`, then `src\WallPicker\bin\Debug\net10.0-wi
 - [x] dotnet build WallpaperSuite.sln = 0 errors / 0 warnings
 
 ## v0.7.0 (test suite + version bump)
-- [x] Added tests/WallpaperSuite.Tests (xUnit, net10.0-windows) referencing only WallpaperSuite.Core; test packages (Microsoft.NET.Test.Sdk, xunit, xunit.runner.visualstudio, coverlet.collector) live only in the test project — shipping projects stay zero-dependency
+- [x] Added tests/WallpaperSuite.Tests (xUnit, net10.0-windows) referencing only WallpaperSuite.Core; test packages (Microsoft.NET.Test.Sdk, xunit, xunit.runner.visualstudio, coverlet.collector) live only in the test project ï¿½ shipping projects stay zero-dependency
 - [x] Tests (AAA, isolated temp dirs via TempDir + AppPaths.SetDataDirOverride, no real %APPDATA%, no network): HotkeySpecTests (parse/format/JSON round-trip), AppConfigTests (EnsureDefaults clamps + Clone deep-copy independence), JsonStoreTests (atomic round-trip, unescaped '+', missing/corrupt fallback), ConfigBackupTests (export/import round-trip, Zip-Slip + non-allowlist rejection, missing config, missing-folder detection), WallpaperLibraryTests (FilterByCollection)
 - [x] ConfigBackup.Export/Import gained an optional dataDir overload (defaults to AppPaths.DataDir) for testability; AppPaths gained SetDataDirOverride test seam (lazy DataDir init)
 - [x] CI: .github/workflows/ci.yml and release.yml run `dotnet test WallpaperSuite.sln -c Release --no-build --verbosity normal` right after the Release build

@@ -75,7 +75,12 @@ internal sealed class MainWindow : Window
         ResizeMode = ResizeMode.NoResize;
         Topmost = false;
         ShowInTaskbar = false;
-        AllowsTransparency = false; // layered child windows do not render on new Windows 11 builds
+        // SetWindowLong(WS_EX_LAYERED) is silently refused on WPF's window class (SetLayeredWindowAttributes -> error 87),
+        // so the TopLevelDesktop layer (Win11 22621+) must be CREATED layered. AllowsTransparency=true makes WPF do that,
+        // which gives real cross-process click-through together with WS_EX_TRANSPARENT (desktop right-click menu works).
+        // Older builds / child fallbacks keep false (layered child windows do not render on new Windows 11 builds).
+        AllowsTransparency = GetBuildNumber() >= 22621;
+        SimpleLogger.Info($"Live wallpaper: AllowsTransparency={AllowsTransparency} (layered at creation)");
         Background = System.Windows.Media.Brushes.Black;
         Opacity = 0;                // start invisible so the pre-attach baseline sample is the clean desktop
         WindowStartupLocation = WindowStartupLocation.Manual;
@@ -349,6 +354,7 @@ internal sealed class MainWindow : Window
             _pinBottom = true;
             try { SetParent(_hwnd, IntPtr.Zero); } catch { /* ignore */ }
             ApplyTopLevelStyle(_hwnd);
+            LogWindowStyles(_hwnd, "TopLevel: right after ApplyTopLevelStyle");
 
             // Desktop-owner pattern: make Progman the OWNER (not parent) so the video survives Win+D
             // and stays below all normal app windows. The window stays top-level (no WS_CHILD).
@@ -357,6 +363,7 @@ internal sealed class MainWindow : Window
             {
                 SetWindowLongPtr(_hwnd, GWLP_HWNDPARENT, progmanOwner);
                 SimpleLogger.Info($"Live wallpaper: owner=Progman(0x{progmanOwner.ToInt64():X})");
+                LogWindowStyles(_hwnd, "TopLevel: after setting Progman owner");
             }
 
             // Size to the primary monitor's full bounds in physical pixels (per-monitor DPI aware).
@@ -368,8 +375,10 @@ internal sealed class MainWindow : Window
                 reason = $"SetWindowPos failed (error {Marshal.GetLastWin32Error()})";
                 return false;
             }
+            LogWindowStyles(_hwnd, "TopLevel: after SetWindowPos");
             RedrawWindow(_hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN | RDW_ERASE);
             ShowWindow(_hwnd, SW_SHOW);
+            LogWindowStyles(_hwnd, "TopLevel: after ShowWindow");
             SimpleLogger.Info($"Live wallpaper: {mode} positioned at ({bounds.Left},{bounds.Top}) {width}x{height}, pinned HWND_BOTTOM");
             return true;
         }
@@ -490,10 +499,22 @@ internal sealed class MainWindow : Window
         style &= ~(WS_CHILD | WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME | WS_SYSMENU);
         SetWindowLong(hwnd, GWL_STYLE, style);
 
+        // WS_EX_TRANSPARENT alone only lets mouse input fall through to windows of the SAME thread.
+        // For real click-through into explorer (desktop right-click menu, icon double-click) the window
+        // must ALSO be layered. alpha 255 = fully opaque, so the video looks exactly the same.
         var ex = GetWindowLong(hwnd, GWL_EXSTYLE);
-        ex &= ~WS_EX_LAYERED;
-        ex |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        var alreadyLayered = (ex & WS_EX_LAYERED) != 0; // true when WPF created it layered (AllowsTransparency=true)
+        ex |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
         SetWindowLong(hwnd, GWL_EXSTYLE, ex);
+        if (!alreadyLayered)
+        {
+            // Only needed when WPF did not create the window layered. Calling this on a WPF layered window
+            // (which uses UpdateLayeredWindow) would break its rendering, so it is skipped in that case.
+            if (!SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
+            {
+                SimpleLogger.Info($"Live wallpaper: SetLayeredWindowAttributes FAILED (error {Marshal.GetLastWin32Error()})");
+            }
+        }
     }
 
     /// <summary>Logs the DefView/video/WorkerW indices and returns true when DefView &lt; video &lt; WorkerW.</summary>
@@ -653,8 +674,47 @@ internal sealed class MainWindow : Window
         const int WM_SYSCOMMAND = 0x0112;
         const int WM_SIZE = 0x0005;
         const int WM_WINDOWPOSCHANGING = 0x0046;
+        const int WM_STYLECHANGING = 0x007C;
+        const int WM_NCHITTEST = 0x0084;
+        const int WM_MOUSEACTIVATE = 0x0021;
+        const int HTTRANSPARENT = -1;
+        const int MA_NOACTIVATE = 3;
         const long SC_MINIMIZE = 0xF020;
         const long SIZE_MINIMIZED = 1;
+
+        // Someone (WPF or Windows) tried to change the extended style: never let LAYERED/TRANSPARENT go away,
+        // and log it so we can see who does it.
+        if (_pinBottom && msg == WM_STYLECHANGING && unchecked((int)wParam.ToInt64()) == GWL_EXSTYLE)
+        {
+            try
+            {
+                var ss = Marshal.PtrToStructure<STYLESTRUCT>(lParam);
+                const uint keep = (uint)(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+                if ((ss.styleNew & keep) != keep)
+                {
+                    if (_styleVetoLogs++ < 10)
+                    {
+                        SimpleLogger.Info($"Live wallpaper: WM_STYLECHANGING tried exstyle 0x{ss.styleOld:X8} -> 0x{ss.styleNew:X8}; re-adding LAYERED|TRANSPARENT");
+                    }
+                    ss.styleNew |= keep;
+                    Marshal.StructureToPtr(ss, lParam, false);
+                }
+            }
+            catch { /* ignore */ }
+        }
+
+        // Never take mouse hits or activation: let the desktop underneath handle clicks.
+        if (_pinBottom && msg == WM_NCHITTEST)
+        {
+            handled = true;
+            return new IntPtr(HTTRANSPARENT);
+        }
+
+        if (_pinBottom && msg == WM_MOUSEACTIVATE)
+        {
+            handled = true;
+            return new IntPtr(MA_NOACTIVATE);
+        }
 
         // Block Show Desktop / Win+M / minimize from hiding the video window.
         if (msg == WM_SYSCOMMAND && (wParam.ToInt64() & 0xFFF0) == SC_MINIMIZE)
@@ -925,7 +985,7 @@ internal sealed class MainWindow : Window
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
@@ -985,6 +1045,15 @@ internal sealed class MainWindow : Window
     private const int SW_SHOWNOACTIVATE = 4;
     private static readonly IntPtr HWND_TOP = IntPtr.Zero;
     private static readonly IntPtr HWND_BOTTOM = new(1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STYLESTRUCT
+    {
+        public uint styleOld;
+        public uint styleNew;
+    }
+
+    private int _styleVetoLogs;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WINDOWPOS
