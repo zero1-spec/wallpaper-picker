@@ -47,8 +47,7 @@ internal sealed class WeatherService : IDisposable
 
         if (!_owner.Config.WeatherEnabled)
         {
-            _http?.Dispose();
-            _http = null;
+            ReleaseClientIfIdle();
             _current = null;
             return;
         }
@@ -67,8 +66,16 @@ internal sealed class WeatherService : IDisposable
         _disposed = true;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         StopTimer();
-        _http?.Dispose();
-        _http = null;
+        ReleaseClientIfIdle();
+    }
+
+    private void ReleaseClientIfIdle()
+    {
+        if (!_busy && _http is not null)
+        {
+            _http.Dispose();
+            _http = null;
+        }
     }
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
@@ -126,7 +133,11 @@ internal sealed class WeatherService : IDisposable
         finally
         {
             _busy = false;
-            if (!_disposed && _owner.Config.WeatherEnabled)
+            if (_disposed || !_owner.Config.WeatherEnabled)
+            {
+                ReleaseClientIfIdle();
+            }
+            else
             {
                 Schedule(RefreshInterval);
             }
@@ -162,9 +173,9 @@ internal sealed class WeatherService : IDisposable
             return;
         }
 
-        _http ??= CreateClient();
+        HttpClient client = _http ??= CreateClient();
         string url = $"{ForecastHost}?latitude={latitude.ToString(CultureInfo.InvariantCulture)}&longitude={longitude.ToString(CultureInfo.InvariantCulture)}&current=weather_code,is_day";
-        string json = await _http.GetStringAsync(url);
+        string json = await client.GetStringAsync(url);
 
         using JsonDocument doc = JsonDocument.Parse(json);
         JsonElement current = doc.RootElement.GetProperty("current");

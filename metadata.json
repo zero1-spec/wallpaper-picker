@@ -1,0 +1,5 @@
+{
+  "name": "WallpaperSuite",
+  "description": "Lightweight, offline-first Windows wallpaper manager (.NET 10, ~13 MB idle RAM, 0% idle CPU, zero third-party runtime dependencies, MIT licensed).",
+  "requestFramePermissions": []
+}

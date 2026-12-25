@@ -122,16 +122,27 @@ internal sealed class IpcWindow : NativeWindow, IDisposable
         base.WndProc(ref m);
     }
 
+    private const int MaxCopyDataBytes = 64 * 1024;
+
     private static bool TryReadCopyData(ref Message m, out string command, out string? argument)
     {
         command = string.Empty;
         argument = null;
         try
         {
-            var copyData = Marshal.PtrToStructure<NativeMethods.COPYDATASTRUCT>(m.LParam);
-            if (copyData.dwData != (UIntPtr)IpcCommand.Magic || copyData.cbData <= 0 || copyData.lpData == IntPtr.Zero)
+            if (m.LParam == IntPtr.Zero)
             {
-                return false; // not our message; ignore foreign WM_COPYDATA
+                return false;
+            }
+
+            var copyData = Marshal.PtrToStructure<NativeMethods.COPYDATASTRUCT>(m.LParam);
+            if (copyData.dwData != (UIntPtr)IpcCommand.Magic
+                || copyData.cbData <= 0
+                || copyData.cbData > MaxCopyDataBytes
+                || (copyData.cbData % sizeof(char)) != 0
+                || copyData.lpData == IntPtr.Zero)
+            {
+                return false; // not our message or malformed payload; ignore
             }
 
             var charCount = copyData.cbData / sizeof(char);

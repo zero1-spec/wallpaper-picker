@@ -25,6 +25,9 @@ public static class ConfigBackup
         "history.json",
     };
 
+    /// <summary>Maximum allowed uncompressed size per JSON entry (10 MB) to prevent zip-bomb OOMs.</summary>
+    private const long MaxEntryBytes = 10L * 1024 * 1024;
+
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
@@ -40,10 +43,10 @@ public static class ConfigBackup
     {
         dataDir ??= AppPaths.DataDir;
         var exported = new List<string>();
-        var temp = zipPath + ".tmp";
+        var temp = $"{zipPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
-            using var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None);
+            using var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             using (var archive = new ZipArchive(fs, ZipArchiveMode.Create))
             {
                 foreach (var name in Allowlist)
@@ -68,9 +71,10 @@ public static class ConfigBackup
     }
 
     /// <summary>
-    /// Restores an allowlisted backup. Rejects unsafe/unknown entries, requires a valid
-    /// config.json, then writes each file atomically. Returns restored files and any
-    /// configured folders that do not exist on this machine.
+    /// Restores an allowlisted backup. Rejects unsafe/unknown entries, enforces a strict
+    /// uncompressed size limit per entry, validates every JSON file before touching disk,
+    /// then writes each file atomically. Returns restored files and any configured folders
+    /// that do not exist on this machine.
     /// </summary>
     /// <param name="dataDir">Optional data directory override (defaults to <see cref="AppPaths.DataDir"/>); used by tests.</param>
     public static ImportResult Import(string zipPath, string? dataDir = null)
@@ -88,12 +92,7 @@ public static class ConfigBackup
                     continue;
                 }
 
-                using var ms = new MemoryStream();
-                using (var entryStream = entry.Open())
-                {
-                    entryStream.CopyTo(ms);
-                }
-                files[entry.FullName] = ms.ToArray();
+                files[entry.FullName] = ReadEntryBounded(entry, MaxEntryBytes);
             }
         }
 
@@ -117,6 +116,8 @@ public static class ConfigBackup
             throw new InvalidDataException("config.json did not deserialize to AppConfig");
         }
 
+        ValidateAuxiliaryFiles(files);
+
         imported.EnsureDefaults();
 
         var missing = new List<string>();
@@ -137,13 +138,93 @@ public static class ConfigBackup
         foreach (var (name, bytes) in files)
         {
             var dest = Path.Combine(dataDir, name);
-            var temp = dest + ".tmp";
-            File.WriteAllBytes(temp, bytes);
-            File.Move(temp, dest, overwrite: true);
-            restored.Add(name);
+            var temp = $"{dest}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllBytes(temp, bytes);
+                File.Move(temp, dest, overwrite: true);
+                restored.Add(name);
+            }
+            catch
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { /* ignore */ }
+                throw;
+            }
         }
 
         return new ImportResult(restored, missing);
+    }
+
+    private static byte[] ReadEntryBounded(ZipArchiveEntry entry, long maxBytes)
+    {
+        using var entryStream = entry.Open();
+        using var ms = new MemoryStream();
+        var buffer = new byte[8192];
+        long total = 0;
+        int read;
+        while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new InvalidDataException($"Backup entry '{entry.FullName}' exceeds maximum allowed size ({maxBytes / (1024 * 1024)} MB).");
+            }
+
+            ms.Write(buffer, 0, read);
+        }
+
+        return ms.ToArray();
+    }
+
+    private static void ValidateAuxiliaryFiles(IReadOnlyDictionary<string, byte[]> files)
+    {
+        if (files.TryGetValue("collections.json", out var collectionsBytes))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(collectionsBytes, SerializerOptions);
+                if (parsed is null)
+                {
+                    throw new InvalidDataException("collections.json did not deserialize to a JSON object");
+                }
+            }
+            catch (Exception ex) when (ex is not InvalidDataException)
+            {
+                throw new InvalidDataException("collections.json is not valid collections JSON", ex);
+            }
+        }
+
+        if (files.TryGetValue("history.json", out var historyBytes))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<HistoryData>(historyBytes, SerializerOptions);
+                if (parsed is null)
+                {
+                    throw new InvalidDataException("history.json did not deserialize to HistoryData");
+                }
+            }
+            catch (Exception ex) when (ex is not InvalidDataException)
+            {
+                throw new InvalidDataException("history.json is not valid history JSON", ex);
+            }
+        }
+
+        if (files.TryGetValue("meta.json", out var metaBytes))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(metaBytes);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    throw new InvalidDataException("meta.json must contain a JSON object");
+                }
+            }
+            catch (Exception ex) when (ex is not InvalidDataException)
+            {
+                throw new InvalidDataException("meta.json is not valid JSON", ex);
+            }
+        }
     }
 
     private static bool IsAllowed(string entryName)

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace WallpaperSuite.Core;
@@ -5,10 +7,12 @@ namespace WallpaperSuite.Core;
 /// <summary>
 /// Generic JSON load/save for a settings file.
 /// Load never throws (missing or corrupt file returns a default instance);
-/// Save is atomic: it writes a temp file first, then File.Replace/Move.
+/// Save is atomic and cross-process synchronized using a named mutex and unique temp file.
 /// </summary>
 public sealed class JsonStore<T> where T : class, new()
 {
+    private static readonly TimeSpan MutexTimeout = TimeSpan.FromSeconds(5);
+
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
@@ -17,12 +21,41 @@ public sealed class JsonStore<T> where T : class, new()
     };
 
     private readonly string _filePath;
+    private readonly string _mutexName;
 
-    public JsonStore(string filePath) => _filePath = filePath;
+    public JsonStore(string filePath)
+    {
+        _filePath = filePath;
+        _mutexName = BuildMutexName(filePath);
+    }
 
     public string FilePath => _filePath;
 
     public T Load()
+    {
+        return WithFileMutex(LoadCore, () => new T());
+    }
+
+    public bool Save(T value)
+    {
+        return WithFileMutex(() => SaveCore(value), () => false);
+    }
+
+    /// <summary>
+    /// Performs an atomic cross-process read-modify-write cycle under the store's named mutex.
+    /// Returns true if the updated value was saved successfully.
+    /// </summary>
+    public bool Update(Func<T, T> updater)
+    {
+        return WithFileMutex(() =>
+        {
+            T current = LoadCore();
+            T updated = updater(current);
+            return SaveCore(updated);
+        }, () => false);
+    }
+
+    private T LoadCore()
     {
         try
         {
@@ -31,7 +64,7 @@ public sealed class JsonStore<T> where T : class, new()
                 return new T();
             }
 
-            using var stream = File.OpenRead(_filePath);
+            using var stream = new FileStream(_filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
             return JsonSerializer.Deserialize<T>(stream, SerializerOptions) ?? new T();
         }
         catch (Exception ex)
@@ -42,8 +75,9 @@ public sealed class JsonStore<T> where T : class, new()
         }
     }
 
-    public bool Save(T value)
+    private bool SaveCore(T value)
     {
+        string? tempPath = null;
         try
         {
             var directory = Path.GetDirectoryName(_filePath);
@@ -52,9 +86,9 @@ public sealed class JsonStore<T> where T : class, new()
                 Directory.CreateDirectory(directory);
             }
 
-            // Write to a temp file next to the target, then swap it in atomically.
-            var tempPath = _filePath + ".tmp";
-            using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            // Write to a unique temp file next to the target, then swap it in atomically.
+            tempPath = $"{_filePath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(stream, value, SerializerOptions);
                 stream.Flush(flushToDisk: true);
@@ -77,6 +111,7 @@ public sealed class JsonStore<T> where T : class, new()
                 File.Move(tempPath, _filePath);
             }
 
+            tempPath = null;
             return true;
         }
         catch (Exception ex)
@@ -84,5 +119,86 @@ public sealed class JsonStore<T> where T : class, new()
             SimpleLogger.Error($"failed to save {typeof(T).Name} to '{_filePath}'", ex);
             return false;
         }
+        finally
+        {
+            if (tempPath is not null)
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    private TResult WithFileMutex<TResult>(Func<TResult> action, Func<TResult> onTimeout)
+    {
+        Mutex? mutex = null;
+        bool acquired = false;
+        try
+        {
+            mutex = new Mutex(initiallyOwned: false, _mutexName);
+            try
+            {
+                acquired = mutex.WaitOne(MutexTimeout);
+            }
+            catch (AbandonedMutexException)
+            {
+                // Previous owner exited abruptly; we now hold the mutex.
+                acquired = true;
+            }
+
+            if (!acquired)
+            {
+                SimpleLogger.Warn($"timed out waiting for JSON file mutex '{_mutexName}' on '{_filePath}'");
+                return onTimeout();
+            }
+
+            return action();
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException or IOException)
+        {
+            SimpleLogger.Warn($"JSON file mutex unavailable for '{_filePath}' ({ex.Message}); proceeding without cross-process lock");
+            return action();
+        }
+        finally
+        {
+            if (acquired && mutex is not null)
+            {
+                try
+                {
+                    mutex.ReleaseMutex();
+                }
+                catch
+                {
+                    // Ignore release errors during shutdown.
+                }
+            }
+
+            mutex?.Dispose();
+        }
+    }
+
+    private static string BuildMutexName(string filePath)
+    {
+        string normalized;
+        try
+        {
+            normalized = Path.GetFullPath(filePath).ToUpperInvariant();
+        }
+        catch
+        {
+            normalized = filePath.ToUpperInvariant();
+        }
+
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return $"Local\\WallpaperSuite.Json.{Convert.ToHexString(hash)[..16]}";
     }
 }

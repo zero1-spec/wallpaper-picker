@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices;
+using System.Runtime.InteropServices;
 
 namespace WallpaperSuite.Core;
 
@@ -6,6 +6,7 @@ namespace WallpaperSuite.Core;
 public static class NativeMethods
 {
     public const int WM_COPYDATA = 0x004A;
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
 
     /// <summary>HWND_MESSAGE parent makes a window message-only (FindWindowEx-only).</summary>
     public static readonly IntPtr HWND_MESSAGE = new(-3);
@@ -23,6 +24,16 @@ public static class NativeMethods
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd,
+        int msg,
+        IntPtr wParam,
+        IntPtr lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out UIntPtr lpdwResult);
 
     // ---- Added for WallPicker (second-instance activation) ----
     public const int SW_SHOW = 5;

@@ -30,16 +30,18 @@ public sealed class ArcCarouselTheme : IWallpaperTheme
 
     public void Show(AppConfig config, string folder, Action<string> onWallpaperSelected)
     {
-        _window = new MainWindow(_configStore, config, folder);
-        _window.Closed += (_, _) =>
+        var window = new MainWindow(_configStore, config, folder);
+        _window = window;
+        window.Closed += (_, _) =>
         {
-            if (!string.IsNullOrWhiteSpace(config.LastApplied))
+            string? applied = window.AppliedPath;
+            if (!string.IsNullOrWhiteSpace(applied))
             {
-                WallpaperSelected?.Invoke(config.LastApplied);
+                WallpaperSelected?.Invoke(applied);
             }
             _window = null;
         };
-        _window.ShowOnCursorMonitor();
+        window.ShowOnCursorMonitor();
     }
 
     public void Hide()

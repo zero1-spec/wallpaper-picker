@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -19,6 +21,8 @@ public static class WallpaperApplier
     private const uint SPI_SETDESKWALLPAPER = 20;
     private const uint SPIF_UPDATEINIFILE = 0x01;
     private const uint SPIF_SENDCHANGE = 0x02;
+    private const uint WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
+    private static readonly IntPtr HWND_BROADCAST = new(0xFFFF);
 
     private static readonly HashSet<string> NativeExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -31,6 +35,10 @@ public static class WallpaperApplier
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, string pvParam, uint fWinIni);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SendNotifyMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     public static (string Style, string Tile) GetRegistryValues(string? fitMode)
     {
@@ -227,12 +235,43 @@ public static class WallpaperApplier
     {
         pngPath = string.Empty;
         error = string.Empty;
+        string? tmpPath = null;
 
         try
         {
             Directory.CreateDirectory(AppPaths.ConvertedDir);
 
-            // Keep the few most recent conversions: in per-monitor mode several
+            string safeKey = BuildSafeCacheKey(sourcePath, cacheKey);
+            pngPath = Path.Combine(AppPaths.ConvertedDir, $"converted_{safeKey}.png");
+            string currentTargetFull = Path.GetFullPath(pngPath);
+
+            // Protect currently active wallpapers (single-monitor or per-monitor) from eviction.
+            var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                currentTargetFull,
+            };
+            AddProtectedConvertedPath(protectedPaths, HistoryStore.CurrentPath);
+            if (HistoryStore.CurrentSet is { } currentSet)
+            {
+                foreach (string activePath in currentSet.Values)
+                {
+                    AddProtectedConvertedPath(protectedPaths, activePath);
+                }
+            }
+            try
+            {
+                using RegistryKey? desktopKey = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", writable: false);
+                if (desktopKey?.GetValue("Wallpaper") is string currentOsWallpaper && !string.IsNullOrWhiteSpace(currentOsWallpaper))
+                {
+                    protectedPaths.Add(Path.GetFullPath(currentOsWallpaper));
+                }
+            }
+            catch
+            {
+                // Best-effort read of current OS wallpaper.
+            }
+
+            // Keep the few most recent non-active conversions: in per-monitor mode several
             // converted files can be on screen at once.
             foreach (string oldFile in Directory.EnumerateFiles(AppPaths.ConvertedDir, "converted_*.png")
                          .OrderByDescending(File.GetLastWriteTimeUtc)
@@ -240,7 +279,10 @@ public static class WallpaperApplier
             {
                 try
                 {
-                    File.Delete(oldFile);
+                    if (!protectedPaths.Contains(Path.GetFullPath(oldFile)))
+                    {
+                        File.Delete(oldFile);
+                    }
                 }
                 catch
                 {
@@ -248,12 +290,7 @@ public static class WallpaperApplier
                 }
             }
 
-            string safeKey = string.IsNullOrWhiteSpace(cacheKey)
-                ? Path.GetFileNameWithoutExtension(sourcePath)
-                : cacheKey;
-
-            pngPath = Path.Combine(AppPaths.ConvertedDir, $"converted_{safeKey}.png");
-            string tmpPath = pngPath + ".tmp";
+            tmpPath = $"{pngPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
 
             BitmapSource frame;
             using (var inFs = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -270,12 +307,14 @@ public static class WallpaperApplier
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(frame));
 
-            using (var outFs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var outFs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 encoder.Save(outFs);
+                outFs.Flush(flushToDisk: true);
             }
 
             File.Move(tmpPath, pngPath, overwrite: true);
+            tmpPath = null;
             return true;
         }
         catch (Exception ex)
@@ -284,12 +323,86 @@ public static class WallpaperApplier
             error = $"Could not convert {Path.GetExtension(sourcePath)} image";
             return false;
         }
+        finally
+        {
+            if (tmpPath is not null)
+            {
+                try
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    private static string BuildSafeCacheKey(string sourcePath, string? cacheKey)
+    {
+        if (!string.IsNullOrWhiteSpace(cacheKey))
+        {
+            var sb = new StringBuilder(cacheKey.Length);
+            foreach (char ch in cacheKey)
+            {
+                if (char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')
+                {
+                    sb.Append(ch);
+                }
+            }
+
+            if (sb.Length > 0)
+            {
+                return sb.ToString();
+            }
+        }
+
+        string normalized;
+        try
+        {
+            normalized = Path.GetFullPath(sourcePath).ToUpperInvariant();
+        }
+        catch
+        {
+            normalized = sourcePath.ToUpperInvariant();
+        }
+
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
+        return Convert.ToHexString(hash).ToLowerInvariant()[..16];
+    }
+
+    private static void AddProtectedConvertedPath(HashSet<string> protectedPaths, string? sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(sourcePath);
+            protectedPaths.Add(full);
+            if (!NativeExtensions.Contains(Path.GetExtension(full)))
+            {
+                string key = BuildSafeCacheKey(full, cacheKey: null);
+                protectedPaths.Add(Path.GetFullPath(Path.Combine(AppPaths.ConvertedDir, $"converted_{key}.png")));
+            }
+        }
+        catch
+        {
+            // Ignore malformed history paths.
+        }
     }
 
     /// <summary>
     /// Sets the Windows DWM accent color from a hex color string (#RRGGBB).
-    /// Writes HKCU\Software\Microsoft\Windows\DWM\AccentColor and ColorizationColor
-    /// as DWORD values in BGR format (0x00BBGGRR). Current user only, no admin required.
+    /// Writes HKCU\Software\Microsoft\Windows\DWM\AccentColor as ABGR (0xFFBBGGRR)
+    /// and ColorizationColor as ARGB (0xFFRRGGBB), then broadcasts WM_DWMCOLORIZATIONCOLORCHANGED.
+    /// Current user only, no admin required.
     /// </summary>
     public static bool ApplyAccentColor(string hexColor, out string? error)
     {
@@ -304,7 +417,7 @@ public static class WallpaperApplier
             }
 
             var c = hexColor.Trim();
-            if (c.StartsWith("#"))
+            if (c.StartsWith('#'))
                 c = c[1..];
             if (c.Length != 6)
             {
@@ -316,8 +429,9 @@ public static class WallpaperApplier
             int g = int.Parse(c.Substring(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
             int b = int.Parse(c.Substring(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
 
-            // Windows stores accent color as DWORD in BGR: 0x00BBGGRR
-            int bgr = (b << 16) | (g << 8) | r;
+            // Windows expects AccentColor as ABGR (0xFFBBGGRR) and ColorizationColor as ARGB (0xFFRRGGBB).
+            int abgr = unchecked((int)0xFF000000) | (b << 16) | (g << 8) | r;
+            int argb = unchecked((int)0xFF000000) | (r << 16) | (g << 8) | b;
 
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM", writable: true);
             if (key is null)
@@ -326,8 +440,10 @@ public static class WallpaperApplier
                 return false;
             }
 
-            key.SetValue("AccentColor", bgr, RegistryValueKind.DWord);
-            key.SetValue("ColorizationColor", bgr, RegistryValueKind.DWord);
+            key.SetValue("AccentColor", abgr, RegistryValueKind.DWord);
+            key.SetValue("ColorizationColor", argb, RegistryValueKind.DWord);
+
+            _ = SendNotifyMessageW(HWND_BROADCAST, WM_DWMCOLORIZATIONCOLORCHANGED, new IntPtr(argb), new IntPtr(1));
 
             SimpleLogger.Info($"Applied accent color #{c}");
             return true;
@@ -342,7 +458,7 @@ public static class WallpaperApplier
 
     /// <summary>
     /// Samples an image and returns a representative primary color as #RRGGBB,
-    /// or null when the image cannot be read.
+    /// or null when the image cannot be read. Decodes a 64 px wide copy to avoid full-res RAM spikes.
     /// </summary>
     public static string? ExtractPrimaryColor(string imagePath)
     {
@@ -355,6 +471,7 @@ public static class WallpaperApplier
             var bi = new BitmapImage();
             bi.BeginInit();
             bi.CacheOption = BitmapCacheOption.OnLoad;
+            bi.DecodePixelWidth = 64;
             bi.StreamSource = fs;
             bi.EndInit();
             bi.Freeze();

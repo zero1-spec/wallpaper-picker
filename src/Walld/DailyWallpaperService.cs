@@ -20,6 +20,7 @@ internal sealed class DailyWallpaperService : IDisposable
 {
     private const string BingHost = "https://www.bing.com";
     private const int KeepFiles = 60;
+    private const long MaxBytes = 25L * 1024 * 1024; // 25 MB
     private static readonly TimeSpan FirstCheckDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CheckInterval = TimeSpan.FromHours(4);
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMinutes(30);
@@ -48,8 +49,7 @@ internal sealed class DailyWallpaperService : IDisposable
 
         if (!_owner.Config.DailyWallpaperEnabled)
         {
-            _http?.Dispose();
-            _http = null;
+            ReleaseClientIfIdle();
             return;
         }
 
@@ -67,8 +67,16 @@ internal sealed class DailyWallpaperService : IDisposable
         _disposed = true;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         StopTimer();
-        _http?.Dispose();
-        _http = null;
+        ReleaseClientIfIdle();
+    }
+
+    private void ReleaseClientIfIdle()
+    {
+        if (!_busy && _http is not null)
+        {
+            _http.Dispose();
+            _http = null;
+        }
     }
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
@@ -129,7 +137,11 @@ internal sealed class DailyWallpaperService : IDisposable
         finally
         {
             _busy = false;
-            if (!_disposed && _owner.Config.DailyWallpaperEnabled)
+            if (_disposed || !_owner.Config.DailyWallpaperEnabled)
+            {
+                ReleaseClientIfIdle();
+            }
+            else
             {
                 Schedule(next);
             }
@@ -139,10 +151,10 @@ internal sealed class DailyWallpaperService : IDisposable
     /// <summary>Fetches today's image info; downloads and applies it when it is new.</summary>
     private async Task CheckAsync()
     {
-        _http ??= CreateClient();
+        HttpClient client = _http ??= CreateClient();
 
         string market = GetMarket();
-        string json = await _http.GetStringAsync($"{BingHost}/HPImageArchive.aspx?format=js&idx=0&n=1&mkt={market}");
+        string json = await client.GetStringAsync($"{BingHost}/HPImageArchive.aspx?format=js&idx=0&n=1&mkt={market}");
 
         using JsonDocument doc = JsonDocument.Parse(json);
         JsonElement image = doc.RootElement.GetProperty("images")[0];
@@ -169,7 +181,7 @@ internal sealed class DailyWallpaperService : IDisposable
 
         if (!File.Exists(target))
         {
-            await DownloadAsync(urlBase, target);
+            await DownloadAsync(client, urlBase, target);
             Cleanup();
         }
 
@@ -182,9 +194,9 @@ internal sealed class DailyWallpaperService : IDisposable
         _owner.ApplyDailyWallpaper(target, startDate, string.IsNullOrWhiteSpace(title) ? "Wallpaper of the day" : title, copyright);
     }
 
-    private async Task DownloadAsync(string urlBase, string target)
+    private async Task DownloadAsync(HttpClient client, string urlBase, string target)
     {
-        string tmp = target + ".part";
+        string tmp = $"{target}.{Environment.ProcessId}.{Guid.NewGuid():N}.part";
         Exception? last = null;
 
         // 4K first, then full HD for markets/images without a UHD version.
@@ -192,19 +204,54 @@ internal sealed class DailyWallpaperService : IDisposable
         {
             try
             {
-                using HttpResponseMessage response = await _http!.GetAsync(BingHost + urlBase + suffix);
+                using HttpResponseMessage response = await client.GetAsync(
+                    BingHost + urlBase + suffix,
+                    HttpCompletionOption.ResponseHeadersRead);
                 response.EnsureSuccessStatusCode();
-                byte[] bytes = await response.Content.ReadAsByteArrayAsync();
 
-                // Must be a real JPEG of a sensible size, never an HTML error page.
-                if (bytes.Length < 50_000 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF)
+                if (response.Content.Headers.ContentLength is long contentLength && contentLength > MaxBytes)
                 {
-                    throw new InvalidDataException($"'{suffix}' is not a JPEG ({bytes.Length} bytes)");
+                    throw new InvalidDataException($"'{suffix}' exceeds maximum size ({contentLength / 1024} KB)");
                 }
 
-                await File.WriteAllBytesAsync(tmp, bytes);
+                long total = 0;
+                var header = new byte[3];
+                int headerRead = 0;
+                var buffer = new byte[8192];
+
+                await using (var source = await response.Content.ReadAsStreamAsync())
+                await using (var dest = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    int read;
+                    while ((read = await source.ReadAsync(buffer)) > 0)
+                    {
+                        total += read;
+                        if (total > MaxBytes)
+                        {
+                            throw new InvalidDataException($"'{suffix}' exceeded maximum size ({MaxBytes / 1024} KB)");
+                        }
+
+                        if (headerRead < header.Length)
+                        {
+                            int copy = Math.Min(read, header.Length - headerRead);
+                            Array.Copy(buffer, 0, header, headerRead, copy);
+                            headerRead += copy;
+                        }
+
+                        await dest.WriteAsync(buffer.AsMemory(0, read));
+                    }
+
+                    await dest.FlushAsync();
+                }
+
+                // Must be a real JPEG of a sensible size, never an HTML error page.
+                if (total < 50_000 || headerRead < 3 || header[0] != 0xFF || header[1] != 0xD8 || header[2] != 0xFF)
+                {
+                    throw new InvalidDataException($"'{suffix}' is not a JPEG ({total} bytes)");
+                }
+
                 File.Move(tmp, target, overwrite: true);
-                SimpleLogger.Info($"wallpaper of the day: downloaded {bytes.Length / 1024} KB ({suffix.Trim('_', '.').Replace(".jpg", "")})");
+                SimpleLogger.Info($"wallpaper of the day: downloaded {total / 1024} KB ({suffix.Trim('_', '.').Replace(".jpg", "")})");
                 return;
             }
             catch (Exception ex) when (ex is HttpRequestException or InvalidDataException)
@@ -215,7 +262,10 @@ internal sealed class DailyWallpaperService : IDisposable
             {
                 try
                 {
-                    File.Delete(tmp);
+                    if (File.Exists(tmp))
+                    {
+                        File.Delete(tmp);
+                    }
                 }
                 catch
                 {

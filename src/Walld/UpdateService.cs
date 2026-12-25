@@ -29,6 +29,7 @@ internal sealed class UpdateService : IDisposable
     private readonly WalldContext _owner;
     private System.Windows.Forms.Timer? _timer;
     private HttpClient? _http;
+    private int _inFlight;
     private bool _disposed;
 
     private string? _installerUrl;
@@ -44,11 +45,16 @@ internal sealed class UpdateService : IDisposable
     public void Reconfigure()
     {
         StopTimer();
-        _http?.Dispose();
-        _http = null;
+        if (_disposed)
+        {
+            return;
+        }
 
         if (!_owner.Config.AutoCheckUpdates)
+        {
+            ReleaseClientIfIdle();
             return;
+        }
 
         var last = _owner.Config.LastUpdateCheck;
         if (last != default && (DateTime.UtcNow - last) < MinCheckInterval)
@@ -69,8 +75,35 @@ internal sealed class UpdateService : IDisposable
         if (_disposed) return;
         _disposed = true;
         StopTimer();
-        _http?.Dispose();
-        _http = null;
+        ReleaseClientIfIdle();
+    }
+
+    private HttpClient AcquireClient()
+    {
+        _inFlight++;
+        return _http ??= CreateClient();
+    }
+
+    private void ReleaseClient()
+    {
+        if (_inFlight > 0)
+        {
+            _inFlight--;
+        }
+
+        if (_disposed || !_owner.Config.AutoCheckUpdates)
+        {
+            ReleaseClientIfIdle();
+        }
+    }
+
+    private void ReleaseClientIfIdle()
+    {
+        if (_inFlight == 0 && _http is not null)
+        {
+            _http.Dispose();
+            _http = null;
+        }
     }
 
     private void Schedule(TimeSpan delay)
@@ -196,11 +229,12 @@ internal sealed class UpdateService : IDisposable
     {
         if (_disposed) return;
 
+        HttpClient? client = null;
         try
         {
-            _http ??= CreateClient();
+            client = AcquireClient();
 
-            using var response = await GetAsyncWithRedirects(_http, new Uri(ApiUrl), HttpCompletionOption.ResponseHeadersRead, CancellationToken.None);
+            using var response = await GetAsyncWithRedirects(client, new Uri(ApiUrl), HttpCompletionOption.ResponseHeadersRead, CancellationToken.None);
             if (!response.IsSuccessStatusCode)
             {
                 string msg = response.StatusCode switch
@@ -314,6 +348,13 @@ internal sealed class UpdateService : IDisposable
             Log($"Unexpected update check failure: {ex.Message}", userTriggered);
             if (userTriggered) _owner.Balloon("Update check failed. See walld.log.");
         }
+        finally
+        {
+            if (client is not null)
+            {
+                ReleaseClient();
+            }
+        }
     }
 
     private void ShowUpdateAvailable(string tag, Version remote, Version local, string notes, string htmlUrl)
@@ -362,81 +403,147 @@ internal sealed class UpdateService : IDisposable
         }
         catch { }
 
-        var completion = new TaskCompletionSource<DownloadResult>();
-        var cts = new CancellationTokenSource();
-
-        _owner.RunOnUiThread(() =>
-        {
-            using var progress = new UpdateProgressDialog();
-            progress.CancelRequested += (_, _) => cts.Cancel();
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await DownloadInstallerAsync(installerUrl, installerPath, cts.Token, p =>
-                        _owner.RunOnUiThread(() => progress.SetProgress(p)));
-
-                    if (cts.Token.IsCancellationRequested)
-                    {
-                        _owner.RunOnUiThread(() => progress.Close());
-                        completion.TrySetResult(DownloadResult.Cancelled);
-                        return;
-                    }
-
-                    await DownloadSha256Async(sha256Url, sha256Path, cts.Token,
-                        p => _owner.RunOnUiThread(() => progress.SetProgress(p + 50)));
-
-                    if (cts.Token.IsCancellationRequested)
-                    {
-                        _owner.RunOnUiThread(() => progress.Close());
-                        completion.TrySetResult(DownloadResult.Cancelled);
-                        return;
-                    }
-
-                    string expectedHash = ReadExpectedHash(sha256Path);
-                    string actualHash = ComputeSha256(installerPath);
-
-                    if (!string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))
-                    {
-                        try { File.Delete(installerPath); } catch { }
-                        try { File.Delete(sha256Path); } catch { }
-                        _owner.RunOnUiThread(() => progress.Close());
-                        _owner.RunOnUiThread(() => _owner.Balloon("Update checksum did not match. Download deleted."));
-                        Log("Update checksum mismatch; installer deleted.", userTriggered: false);
-                        completion.TrySetResult(DownloadResult.Failed);
-                        return;
-                    }
-
-                    _owner.RunOnUiThread(() => progress.Close());
-                    completion.TrySetResult(DownloadResult.Success);
-                }
-                catch (OperationCanceledException)
-                {
-                    _owner.RunOnUiThread(() => progress.Close());
-                    completion.TrySetResult(DownloadResult.Cancelled);
-                }
-                catch (Exception ex)
-                {
-                    _owner.RunOnUiThread(() => progress.Close());
-                    _owner.RunOnUiThread(() => _owner.Balloon($"Update download failed: {ex.Message}"));
-                    Log($"Update download failed: {ex.Message}", userTriggered: false);
-                    completion.TrySetResult(DownloadResult.Failed);
-                }
-            });
-
-            progress.ShowDialog();
-        });
-
-        var result = await completion.Task;
-        if (result != DownloadResult.Success) return;
+        var completion = new TaskCompletionSource<DownloadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var downloadTaskTcs = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+        CancellationToken ct = cts.Token;
+        HttpClient client = AcquireClient();
 
         try
         {
-            var psi = new ProcessStartInfo(installerPath, "/SILENT /NORESTART")
+            _owner.RunOnUiThread(() =>
+            {
+                using var progress = new UpdateProgressDialog();
+                bool completedNormally = false;
+
+                void SafeClose()
+                {
+                    if (!progress.IsDisposed && progress.IsHandleCreated)
+                    {
+                        progress.Close();
+                    }
+                }
+
+                void SafeSetProgress(int p)
+                {
+                    if (!progress.IsDisposed && progress.IsHandleCreated && !ct.IsCancellationRequested)
+                    {
+                        progress.SetProgress(p);
+                    }
+                }
+
+                progress.CancelRequested += (_, _) =>
+                {
+                    try { cts.Cancel(); } catch (ObjectDisposedException) { }
+                    SafeClose();
+                };
+
+                progress.FormClosing += (_, _) =>
+                {
+                    if (!completedNormally)
+                    {
+                        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+                        completion.TrySetResult(DownloadResult.Cancelled);
+                    }
+                };
+
+                Task backgroundTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await DownloadInstallerAsync(client, installerUrl, installerPath, ct, p =>
+                            _owner.RunOnUiThread(() => SafeSetProgress(p)));
+
+                        if (ct.IsCancellationRequested)
+                        {
+                            completion.TrySetResult(DownloadResult.Cancelled);
+                            _owner.RunOnUiThread(SafeClose);
+                            return;
+                        }
+
+                        await DownloadSha256Async(client, sha256Url, sha256Path, ct,
+                            p => _owner.RunOnUiThread(() => SafeSetProgress(p + 50)));
+
+                        if (ct.IsCancellationRequested)
+                        {
+                            completion.TrySetResult(DownloadResult.Cancelled);
+                            _owner.RunOnUiThread(SafeClose);
+                            return;
+                        }
+
+                        string expectedHash = ReadExpectedHash(sha256Path);
+                        string actualHash = ComputeSha256(installerPath);
+
+                        if (!string.Equals(expectedHash, actualHash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { File.Delete(installerPath); } catch { }
+                            try { File.Delete(sha256Path); } catch { }
+                            completedNormally = true;
+                            completion.TrySetResult(DownloadResult.Failed);
+                            _owner.RunOnUiThread(() =>
+                            {
+                                SafeClose();
+                                _owner.Balloon("Update checksum did not match. Download deleted.");
+                            });
+                            Log("Update checksum mismatch; installer deleted.", userTriggered: false);
+                            return;
+                        }
+
+                        completedNormally = true;
+                        completion.TrySetResult(DownloadResult.Success);
+                        _owner.RunOnUiThread(SafeClose);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        completion.TrySetResult(DownloadResult.Cancelled);
+                        _owner.RunOnUiThread(SafeClose);
+                    }
+                    catch (Exception ex)
+                    {
+                        completedNormally = true;
+                        completion.TrySetResult(DownloadResult.Failed);
+                        _owner.RunOnUiThread(() =>
+                        {
+                            SafeClose();
+                            _owner.Balloon($"Update download failed: {ex.Message}");
+                        });
+                        Log($"Update download failed: {ex.Message}", userTriggered: false);
+                    }
+                });
+                downloadTaskTcs.TrySetResult(backgroundTask);
+
+                progress.ShowDialog();
+                if (!completedNormally)
+                {
+                    try { cts.Cancel(); } catch (ObjectDisposedException) { }
+                    completion.TrySetResult(DownloadResult.Cancelled);
+                }
+            });
+
+            var result = await completion.Task;
+            if (downloadTaskTcs.Task.IsCompletedSuccessfully)
+            {
+                try { await downloadTaskTcs.Task.Result; } catch { }
+            }
+
+            if (result != DownloadResult.Success || ct.IsCancellationRequested || _disposed)
+            {
+                return;
+            }
+        }
+        finally
+        {
+            ReleaseClient();
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo(installerPath)
             {
                 UseShellExecute = false,
             };
+            psi.ArgumentList.Add("/SILENT");
+            psi.ArgumentList.Add("/NORESTART");
             Process.Start(psi);
             _owner.Shutdown();
         }
@@ -447,9 +554,9 @@ internal sealed class UpdateService : IDisposable
         }
     }
 
-    private async Task DownloadInstallerAsync(string installerUrl, string targetPath, CancellationToken ct, Action<int> progress)
+    private async Task DownloadInstallerAsync(HttpClient client, string installerUrl, string targetPath, CancellationToken ct, Action<int> progress)
     {
-        using var response = await GetAsyncWithRedirects(_http!, new Uri(installerUrl), HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await GetAsyncWithRedirects(client, new Uri(installerUrl), HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
         using var stream = await response.Content.ReadAsStreamAsync(ct);
@@ -469,9 +576,9 @@ internal sealed class UpdateService : IDisposable
         }
     }
 
-    private async Task DownloadSha256Async(string sha256Url, string targetPath, CancellationToken ct, Action<int> progress)
+    private async Task DownloadSha256Async(HttpClient client, string sha256Url, string targetPath, CancellationToken ct, Action<int> progress)
     {
-        using var response = await GetAsyncWithRedirects(_http!, new Uri(sha256Url), HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await GetAsyncWithRedirects(client, new Uri(sha256Url), HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
         string hashText = await response.Content.ReadAsStringAsync(ct);
         await File.WriteAllTextAsync(targetPath, hashText, ct);

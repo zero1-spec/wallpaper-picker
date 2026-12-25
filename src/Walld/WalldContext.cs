@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using WallpaperSuite.Core;
 using WallpaperSuite.Core.Themes;
 
@@ -160,9 +161,17 @@ internal sealed class WalldContext : ApplicationContext
                 return;
             }
 
-            string themeArg = $"--theme {_config.ActiveWallpaperTheme}";
-            using var process = Process.Start(new ProcessStartInfo(pickerPath, themeArg) { UseShellExecute = true });
-            SimpleLogger.Info($"picker started: \"{pickerPath}\" {themeArg}");
+            string themeId = ThemeRegistry.Contains(_config.ActiveWallpaperTheme)
+                ? _config.ActiveWallpaperTheme
+                : ThemeRegistry.DefaultThemeId;
+            var psi = new ProcessStartInfo(pickerPath)
+            {
+                UseShellExecute = false,
+            };
+            psi.ArgumentList.Add("--theme");
+            psi.ArgumentList.Add(themeId);
+            using var process = Process.Start(psi);
+            SimpleLogger.Info($"picker started: \"{pickerPath}\" --theme {themeId}");
         }
         catch (Exception ex)
         {
@@ -569,17 +578,35 @@ internal sealed class WalldContext : ApplicationContext
     /// </summary>
     public void StopLiveWallpaper(bool rememberForNextStart = false)
     {
-        try
+        var proc = _liveWallpaperProcess;
+        _liveWallpaperProcess = null;
+        if (proc is not null)
         {
-            if (_liveWallpaperProcess is not null && !_liveWallpaperProcess.HasExited)
+            try
             {
-                _liveWallpaperProcess.Kill();
-                _liveWallpaperProcess.WaitForExit(2000);
-                _liveWallpaperProcess.Dispose();
+                if (!proc.HasExited)
+                {
+                    if (proc.CloseMainWindow())
+                    {
+                        proc.WaitForExit(1500);
+                    }
+
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        proc.WaitForExit(2000);
+                    }
+                }
             }
-            _liveWallpaperProcess = null;
+            catch (Exception ex)
+            {
+                SimpleLogger.Warn($"live wallpaper: error stopping process ({ex.Message})");
+            }
+            finally
+            {
+                proc.Dispose();
+            }
         }
-        catch { }
 
         if (!rememberForNextStart && _config.LiveWallpaperEnabled)
         {
@@ -820,11 +847,53 @@ internal sealed class WalldContext : ApplicationContext
         Balloon($"{count} hidden wallpaper(s) are back in rotation.", ToolTipIcon.Info);
     }
 
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr ILCreateFromPathW(string pszPath);
+
+    [DllImport("shell32.dll")]
+    private static extern void ILFree(IntPtr pidl);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);
+
     private static void ShowInExplorer(string path)
     {
         try
         {
-            using var _ = Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            string fullPath = Path.GetFullPath(path);
+            if (!File.Exists(fullPath) && !Directory.Exists(fullPath))
+            {
+                SimpleLogger.Warn($"cannot show missing path in Explorer: '{fullPath}'");
+                return;
+            }
+
+            // Use the Shell API directly to avoid command-line quoting/comma/injection issues.
+            IntPtr pidl = ILCreateFromPathW(fullPath);
+            if (pidl != IntPtr.Zero)
+            {
+                try
+                {
+                    int hr = SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0);
+                    if (hr == 0)
+                    {
+                        return;
+                    }
+
+                    SimpleLogger.Warn($"SHOpenFolderAndSelectItems returned 0x{hr:X8} for '{fullPath}'; falling back to parent folder");
+                }
+                finally
+                {
+                    ILFree(pidl);
+                }
+            }
+
+            string? parent = Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+            {
+                var psi = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+                psi.ArgumentList.Add(parent);
+                using var _ = Process.Start(psi);
+            }
         }
         catch (Exception ex)
         {
@@ -877,63 +946,68 @@ internal sealed class WalldContext : ApplicationContext
     /// <summary>Saves the edited config, syncs autostart and re-registers hotkeys live.</summary>
     private IReadOnlyList<HotkeyRegistrationFailure> ApplySettings(AppConfig config)
     {
-        // Values that may have changed while the dialog was open, and that the
-        // dialog does not edit, come from their owners instead of the stale draft.
-        // The picker writes favorites, hidden wallpapers, collections and the last
-        // applied path straight to config.json, so refresh those from disk first.
-        SyncPickerSettings();
-        config.Favorites = _config.Favorites;
-        config.LastApplied = _config.LastApplied;
-        config.Collections = _config.Collections;
-        config.Excluded = _settingsForm?.ExcludedCleared == true ? [] : _config.Excluded;
-        config.DailyWallpaperLastDate = _config.DailyWallpaperLastDate;
-        config.LastUpdateCheck = _config.LastUpdateCheck;   // written by UpdateService
-        config.SkippedVersion = _config.SkippedVersion;     // "Skip this version"
+        // Atomically merge settings edits with the latest on-disk config under the
+        // cross-process mutex so concurrent picker/updater writes are never lost.
+        bool excludedCleared = _settingsForm?.ExcludedCleared == true;
+        AppConfig merged = config.Clone();
+        _configStore.Update(disk =>
+        {
+            disk.EnsureDefaults();
+            merged.Favorites = [.. (disk.Favorites ?? [])];
+            merged.LastApplied = disk.LastApplied;
+            merged.Collections = [.. (disk.Collections ?? [])];
+            merged.Excluded = excludedCleared ? [] : [.. (disk.Excluded ?? [])];
+            merged.DailyWallpaperLastDate = disk.DailyWallpaperLastDate;
+            merged.LastUpdateCheck = disk.LastUpdateCheck;
+            merged.SkippedVersion = disk.SkippedVersion;
+            merged.EnsureDefaults();
+            return merged;
+        });
 
-    bool dailyChanged = config.DailyWallpaperEnabled != _config.DailyWallpaperEnabled;
-    bool autoCheckChanged = config.AutoCheckUpdates != _config.AutoCheckUpdates;
-    bool weatherChanged = config.WeatherEnabled != _config.WeatherEnabled
-        || !string.Equals(config.WeatherMode, _config.WeatherMode, StringComparison.Ordinal)
-        || !string.Equals(config.WeatherCity, _config.WeatherCity, StringComparison.Ordinal)
-        || config.WeatherLatitude != _config.WeatherLatitude
-        || config.WeatherLongitude != _config.WeatherLongitude;
-    bool wallhavenChanged = config.WallhavenEnabled != _config.WallhavenEnabled
-        || !string.Equals(config.WallhavenQuery, _config.WallhavenQuery, StringComparison.Ordinal)
-        || !string.Equals(config.WallhavenCategory, _config.WallhavenCategory, StringComparison.Ordinal)
-        || !string.Equals(config.WallhavenSorting, _config.WallhavenSorting, StringComparison.Ordinal)
-        || !string.Equals(config.WallhavenTopRange, _config.WallhavenTopRange, StringComparison.Ordinal);
-    bool liveChanged = config.LiveWallpaperEnabled != _config.LiveWallpaperEnabled
-        || !string.Equals(config.LiveWallpaperPath, _config.LiveWallpaperPath, StringComparison.Ordinal)
-        || config.LiveWallpaperMuted != _config.LiveWallpaperMuted
-        || config.LiveWallpaperVolume != _config.LiveWallpaperVolume
-        || config.LiveWallpaperPauseOnFullscreen != _config.LiveWallpaperPauseOnFullscreen
-        || config.LiveWallpaperPauseOnBatterySaver != _config.LiveWallpaperPauseOnBatterySaver;
-    config.EnsureDefaults();
-    _config = config;
-    if (dailyChanged)
-    {
-        _daily.Reconfigure();
-    }
-    if (weatherChanged)
-    {
-        _weather.Reconfigure();
-    }
-    if (wallhavenChanged)
-    {
-        _wallhaven.Reconfigure();
-    }
-    if (autoCheckChanged)
-    {
-        _update.Reconfigure();
-    }
-    if (liveChanged)
-    {
-        ApplyLiveWallpaperChange();
-    }
-        _configStore.Save(_config); // atomic save
+        bool dailyChanged = merged.DailyWallpaperEnabled != _config.DailyWallpaperEnabled;
+        bool autoCheckChanged = merged.AutoCheckUpdates != _config.AutoCheckUpdates;
+        bool weatherChanged = merged.WeatherEnabled != _config.WeatherEnabled
+            || !string.Equals(merged.WeatherMode, _config.WeatherMode, StringComparison.Ordinal)
+            || !string.Equals(merged.WeatherCity, _config.WeatherCity, StringComparison.Ordinal)
+            || merged.WeatherLatitude != _config.WeatherLatitude
+            || merged.WeatherLongitude != _config.WeatherLongitude;
+        bool wallhavenChanged = merged.WallhavenEnabled != _config.WallhavenEnabled
+            || !string.Equals(merged.WallhavenQuery, _config.WallhavenQuery, StringComparison.Ordinal)
+            || !string.Equals(merged.WallhavenCategory, _config.WallhavenCategory, StringComparison.Ordinal)
+            || !string.Equals(merged.WallhavenSorting, _config.WallhavenSorting, StringComparison.Ordinal)
+            || !string.Equals(merged.WallhavenTopRange, _config.WallhavenTopRange, StringComparison.Ordinal);
+        bool liveChanged = merged.LiveWallpaperEnabled != _config.LiveWallpaperEnabled
+            || !string.Equals(merged.LiveWallpaperPath, _config.LiveWallpaperPath, StringComparison.Ordinal)
+            || merged.LiveWallpaperMuted != _config.LiveWallpaperMuted
+            || merged.LiveWallpaperVolume != _config.LiveWallpaperVolume
+            || merged.LiveWallpaperPauseOnFullscreen != _config.LiveWallpaperPauseOnFullscreen
+            || merged.LiveWallpaperPauseOnBatterySaver != _config.LiveWallpaperPauseOnBatterySaver;
+
+        _config = merged;
+        if (dailyChanged)
+        {
+            _daily.Reconfigure();
+        }
+        if (weatherChanged)
+        {
+            _weather.Reconfigure();
+        }
+        if (wallhavenChanged)
+        {
+            _wallhaven.Reconfigure();
+        }
+        if (autoCheckChanged)
+        {
+            _update.Reconfigure();
+        }
+        if (liveChanged)
+        {
+            ApplyLiveWallpaperChange();
+        }
+
         try
         {
-            ApplyAutoStart(config.StartWithWindows);
+            ApplyAutoStart(_config.StartWithWindows);
         }
         catch (Exception ex)
         {

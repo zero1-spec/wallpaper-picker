@@ -47,8 +47,7 @@ internal sealed class WallhavenWallpaperService : IDisposable
 
         if (!_owner.Config.WallhavenEnabled)
         {
-            _http?.Dispose();
-            _http = null;
+            ReleaseClientIfIdle();
             return;
         }
 
@@ -66,8 +65,16 @@ internal sealed class WallhavenWallpaperService : IDisposable
         _disposed = true;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         StopTimer();
-        _http?.Dispose();
-        _http = null;
+        ReleaseClientIfIdle();
+    }
+
+    private void ReleaseClientIfIdle()
+    {
+        if (!_busy && _http is not null)
+        {
+            _http.Dispose();
+            _http = null;
+        }
     }
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
@@ -144,6 +151,10 @@ internal sealed class WallhavenWallpaperService : IDisposable
         finally
         {
             _busy = false;
+            if (_disposed || !_owner.Config.WallhavenEnabled)
+            {
+                ReleaseClientIfIdle();
+            }
         }
     }
 
@@ -197,18 +208,22 @@ internal sealed class WallhavenWallpaperService : IDisposable
         finally
         {
             _busy = false;
+            if (_disposed || !_owner.Config.WallhavenEnabled)
+            {
+                ReleaseClientIfIdle();
+            }
         }
     }
 
     /// <summary>Searches up to <see cref="NextMaxPages"/> pages, picks a random unseen image, downloads and applies it.</summary>
     private async Task<(bool Applied, string Message)> FetchRandomNewAsync()
     {
-        _http ??= CreateClient();
+        HttpClient client = _http ??= CreateClient();
         Directory.CreateDirectory(AppPaths.WallhavenDir);
 
         for (int page = 1; page <= NextMaxPages; page++)
         {
-            string json = await _http.GetStringAsync(BuildUrl(_owner.Config, page));
+            string json = await client.GetStringAsync(BuildUrl(_owner.Config, page));
 
             using JsonDocument doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
@@ -244,7 +259,7 @@ internal sealed class WallhavenWallpaperService : IDisposable
             string stamp = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
             string target = Path.Combine(AppPaths.WallhavenDir, $"{stamp}_wh_{pick.Id}{pick.Ext}");
 
-            await DownloadAsync(pick.Url, target);
+            await DownloadAsync(client, pick.Url, target);
             Cleanup();
 
             if (_disposed || !_owner.Config.WallhavenEnabled)
@@ -286,7 +301,11 @@ internal sealed class WallhavenWallpaperService : IDisposable
         finally
         {
             _busy = false;
-            if (!_disposed && _owner.Config.WallhavenEnabled)
+            if (_disposed || !_owner.Config.WallhavenEnabled)
+            {
+                ReleaseClientIfIdle();
+            }
+            else
             {
                 Schedule(next);
             }
@@ -297,10 +316,10 @@ internal sealed class WallhavenWallpaperService : IDisposable
     private async Task<string> CheckAsync()
     {
         AppConfig config = _owner.Config;
-        _http ??= CreateClient();
+        HttpClient client = _http ??= CreateClient();
 
         string url = BuildUrl(config);
-        string json = await _http.GetStringAsync(url);
+        string json = await client.GetStringAsync(url);
 
         using JsonDocument doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
@@ -328,7 +347,7 @@ internal sealed class WallhavenWallpaperService : IDisposable
             string stamp = DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
             string target = Path.Combine(AppPaths.WallhavenDir, $"{stamp}_wh_{id}{ext}");
 
-            await DownloadAsync(image, target);
+            await DownloadAsync(client, image, target);
             Cleanup();
 
             if (_disposed || !_owner.Config.WallhavenEnabled)
@@ -424,34 +443,68 @@ internal sealed class WallhavenWallpaperService : IDisposable
         }
     }
 
-    private async Task DownloadAsync(string imageUrl, string target)
+    private async Task DownloadAsync(HttpClient client, string imageUrl, string target)
     {
-        string tmp = target + ".part";
+        string tmp = $"{target}.{Environment.ProcessId}.{Guid.NewGuid():N}.part";
         try
         {
-            using HttpResponseMessage response = await _http!.GetAsync(imageUrl);
+            using HttpResponseMessage response = await client.GetAsync(
+                imageUrl,
+                HttpCompletionOption.ResponseHeadersRead);
             response.EnsureSuccessStatusCode();
-            byte[] bytes = await response.Content.ReadAsByteArrayAsync();
 
-            if (bytes.Length > MaxBytes)
+            if (response.Content.Headers.ContentLength is long contentLength && contentLength > MaxBytes)
             {
-                throw new InvalidDataException($"image too large ({bytes.Length / 1024} KB)");
+                throw new InvalidDataException($"image too large ({contentLength / 1024} KB)");
             }
 
-            if (!IsJpeg(bytes) && !IsPng(bytes))
+            long total = 0;
+            var header = new byte[4];
+            int headerRead = 0;
+            var buffer = new byte[8192];
+
+            await using (var source = await response.Content.ReadAsStreamAsync())
+            await using (var dest = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                int read;
+                while ((read = await source.ReadAsync(buffer)) > 0)
+                {
+                    total += read;
+                    if (total > MaxBytes)
+                    {
+                        throw new InvalidDataException($"image exceeded maximum size ({MaxBytes / 1024} KB)");
+                    }
+
+                    if (headerRead < header.Length)
+                    {
+                        int copy = Math.Min(read, header.Length - headerRead);
+                        Array.Copy(buffer, 0, header, headerRead, copy);
+                        headerRead += copy;
+                    }
+
+                    await dest.WriteAsync(buffer.AsMemory(0, read));
+                }
+
+                await dest.FlushAsync();
+            }
+
+            byte[] magic = headerRead == header.Length ? header : header[..headerRead];
+            if (!IsJpeg(magic) && !IsPng(magic))
             {
                 throw new InvalidDataException("not a JPEG or PNG");
             }
 
-            await File.WriteAllBytesAsync(tmp, bytes);
             File.Move(tmp, target, overwrite: true);
-            SimpleLogger.Info($"wallhaven: saved {bytes.Length / 1024} KB");
+            SimpleLogger.Info($"wallhaven: saved {total / 1024} KB");
         }
         finally
         {
             try
             {
-                File.Delete(tmp);
+                if (File.Exists(tmp))
+                {
+                    File.Delete(tmp);
+                }
             }
             catch
             {

@@ -55,28 +55,31 @@ public static class HistoryStore
         string full = SafeFullPath(path);
         lock (Gate)
         {
-            HistoryData data = LoadNormalized();
-            if (data.Index >= 0
-                && data.Index < data.Paths.Count
-                && SamePath(data.Paths[data.Index], full))
+            Store.Update(data =>
             {
-                return; // already the current entry
-            }
+                Normalize(data);
+                if (data.Index >= 0
+                    && data.Index < data.Paths.Count
+                    && SamePath(data.Paths[data.Index], full))
+                {
+                    return data; // already the current entry
+                }
 
-            // Applying something new after going back replaces the forward history.
-            if (data.Index >= 0 && data.Index < data.Paths.Count - 1)
-            {
-                data.Paths.RemoveRange(data.Index + 1, data.Paths.Count - data.Index - 1);
-            }
+                // Applying something new after going back replaces the forward history.
+                if (data.Index >= 0 && data.Index < data.Paths.Count - 1)
+                {
+                    data.Paths.RemoveRange(data.Index + 1, data.Paths.Count - data.Index - 1);
+                }
 
-            if (data.Paths.Count == 0 || !SamePath(data.Paths[^1], full))
-            {
-                data.Paths.Add(full);
-            }
+                if (data.Paths.Count == 0 || !SamePath(data.Paths[^1], full))
+                {
+                    data.Paths.Add(full);
+                }
 
-            Trim(data);
-            data.Index = data.Paths.Count - 1;
-            Store.Save(data);
+                Trim(data);
+                data.Index = data.Paths.Count - 1;
+                return data;
+            });
         }
     }
 
@@ -85,25 +88,30 @@ public static class HistoryStore
     {
         lock (Gate)
         {
-            HistoryData data = LoadNormalized();
-            if (data.Paths.Count == 0)
+            string? previous = null;
+            Store.Update(data =>
             {
-                return null;
-            }
+                Normalize(data);
+                if (data.Paths.Count == 0)
+                {
+                    return data;
+                }
 
-            if (data.Index < 0)
-            {
-                data.Index = data.Paths.Count - 1;
-            }
+                if (data.Index < 0)
+                {
+                    data.Index = data.Paths.Count - 1;
+                }
 
-            if (data.Index <= 0)
-            {
-                return null;
-            }
+                if (data.Index <= 0)
+                {
+                    return data;
+                }
 
-            data.Index--;
-            Store.Save(data);
-            return data.Paths[data.Index];
+                data.Index--;
+                previous = data.Paths[data.Index];
+                return data;
+            });
+            return previous;
         }
     }
 
@@ -120,20 +128,23 @@ public static class HistoryStore
 
         lock (Gate)
         {
-            HistoryData data = LoadNormalized();
-            if (data.SetIndex >= 0 && data.SetIndex < data.Sets.Count - 1)
+            Store.Update(data =>
             {
-                data.Sets.RemoveRange(data.SetIndex + 1, data.Sets.Count - data.SetIndex - 1);
-            }
+                Normalize(data);
+                if (data.SetIndex >= 0 && data.SetIndex < data.Sets.Count - 1)
+                {
+                    data.Sets.RemoveRange(data.SetIndex + 1, data.Sets.Count - data.SetIndex - 1);
+                }
 
-            data.Sets.Add(new Dictionary<string, string>(monitorPaths, StringComparer.OrdinalIgnoreCase));
-            if (data.Sets.Count > MaxEntries)
-            {
-                data.Sets.RemoveRange(0, data.Sets.Count - MaxEntries);
-            }
+                data.Sets.Add(new Dictionary<string, string>(monitorPaths, StringComparer.OrdinalIgnoreCase));
+                if (data.Sets.Count > MaxEntries)
+                {
+                    data.Sets.RemoveRange(0, data.Sets.Count - MaxEntries);
+                }
 
-            data.SetIndex = data.Sets.Count - 1;
-            Store.Save(data);
+                data.SetIndex = data.Sets.Count - 1;
+                return data;
+            });
         }
     }
 
@@ -142,15 +153,20 @@ public static class HistoryStore
     {
         lock (Gate)
         {
-            HistoryData data = LoadNormalized();
-            if (data.SetIndex <= 0)
+            Dictionary<string, string>? previous = null;
+            Store.Update(data =>
             {
-                return null;
-            }
+                Normalize(data);
+                if (data.SetIndex <= 0)
+                {
+                    return data;
+                }
 
-            data.SetIndex--;
-            Store.Save(data);
-            return data.Sets[data.SetIndex];
+                data.SetIndex--;
+                previous = data.Sets[data.SetIndex];
+                return data;
+            });
+            return previous;
         }
     }
 
@@ -167,9 +183,105 @@ public static class HistoryStore
         }
     }
 
+    /// <summary>
+    /// Removes the specified paths from both main history (<see cref="HistoryData.Paths"/>)
+    /// and per-monitor history (<see cref="HistoryData.Sets"/>) under the shared lock.
+    /// Returns the total number of removed entries.
+    /// </summary>
+    public static int RemovePaths(IEnumerable<string> paths)
+    {
+        var removeSet = new HashSet<string>(
+            paths.Where(p => !string.IsNullOrWhiteSpace(p)).Select(SafeFullPath),
+            StringComparer.OrdinalIgnoreCase);
+        if (removeSet.Count == 0)
+        {
+            return 0;
+        }
+
+        lock (Gate)
+        {
+            int removed = 0;
+            Store.Update(data =>
+            {
+                Normalize(data);
+
+                int oldIndex = data.Index;
+                var newPaths = new List<string>(data.Paths.Count);
+                int newIndex = -1;
+                for (int i = 0; i < data.Paths.Count; i++)
+                {
+                    string entry = data.Paths[i];
+                    if (removeSet.Contains(SafeFullPath(entry)) || removeSet.Contains(entry))
+                    {
+                        removed++;
+                        continue;
+                    }
+
+                    if (i <= oldIndex)
+                    {
+                        newIndex = newPaths.Count;
+                    }
+
+                    newPaths.Add(entry);
+                }
+
+                data.Paths = newPaths;
+                data.Index = newPaths.Count == 0 ? -1 : Math.Clamp(newIndex, 0, newPaths.Count - 1);
+
+                int oldSetIndex = data.SetIndex;
+                var newSets = new List<Dictionary<string, string>>(data.Sets.Count);
+                int newSetIndex = -1;
+                for (int i = 0; i < data.Sets.Count; i++)
+                {
+                    var originalSet = data.Sets[i];
+                    if (originalSet is null)
+                    {
+                        continue;
+                    }
+
+                    var filtered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pair in originalSet)
+                    {
+                        if (removeSet.Contains(SafeFullPath(pair.Value)) || removeSet.Contains(pair.Value))
+                        {
+                            removed++;
+                            continue;
+                        }
+
+                        filtered[pair.Key] = pair.Value;
+                    }
+
+                    if (filtered.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    if (i <= oldSetIndex)
+                    {
+                        newSetIndex = newSets.Count;
+                    }
+
+                    newSets.Add(filtered);
+                }
+
+                data.Sets = newSets;
+                data.SetIndex = newSets.Count == 0 ? -1 : Math.Clamp(newSetIndex, 0, newSets.Count - 1);
+                return data;
+            });
+
+            return removed;
+        }
+    }
+
     private static HistoryData LoadNormalized()
     {
         HistoryData data = Store.Load();
+        Normalize(data);
+        return data;
+    }
+
+    private static void Normalize(HistoryData data)
+    {
         data.Sets ??= [];
         if (data.Sets.Count == 0)
         {
@@ -189,8 +301,6 @@ public static class HistoryStore
         {
             data.Index = data.Paths.Count - 1;
         }
-
-        return data;
     }
 
     private static void Trim(HistoryData data)

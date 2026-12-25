@@ -8,7 +8,9 @@ namespace WallpaperSuite.Core;
 /// </summary>
 public static class IpcClient
 {
-    /// <summary>Sends a command to the daemon. Returns false when no daemon is running.</summary>
+    private const uint SendTimeoutMs = 2000;
+
+    /// <summary>Sends a command to the daemon. Returns false when no daemon is running or the send timed out.</summary>
     public static bool Send(string command, string? argument = null)
     {
         var daemonWindow = FindDaemonWindow();
@@ -30,7 +32,21 @@ public static class IpcClient
             };
             Marshal.StructureToPtr(copyData, copyDataPtr, fDeleteOld: false);
 
-            _ = NativeMethods.SendMessage(daemonWindow, NativeMethods.WM_COPYDATA, IntPtr.Zero, copyDataPtr);
+            var sent = NativeMethods.SendMessageTimeout(
+                daemonWindow,
+                NativeMethods.WM_COPYDATA,
+                IntPtr.Zero,
+                copyDataPtr,
+                NativeMethods.SMTO_ABORTIFHUNG,
+                SendTimeoutMs,
+                out _);
+            if (sent == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                SimpleLogger.Warn($"IPC SendMessageTimeout failed for command '{command}' (Win32 error {err})");
+                return false;
+            }
+
             return true;
         }
         finally

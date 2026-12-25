@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
@@ -381,7 +381,7 @@ _ = StartScanAsync();
 
         if (added.Count > 0)
         {
-            _configStore.Save(_config);
+            SavePickerOwnedConfig();
             ShowToast($"Added {added.Count} folder(s) from drag-and-drop", 2000);
             RescanFolders();
         }
@@ -1000,7 +1000,7 @@ _ = StartScanAsync();
             ShowToast("Hidden from Next and auto-change  (X to undo)", 2000);
         }
 
-        _configStore.Save(_config);
+        SavePickerOwnedConfig();
         UpdateStatus();
     }
 
@@ -1059,7 +1059,7 @@ _ = StartScanAsync();
         }
 
         _config.Excluded.RemoveAll(SamePath);
-        _configStore.Save(_config);
+        SavePickerOwnedConfig();
 
         _selected = Math.Clamp(_selected, 0, Math.Max(0, _items.Count - 1));
         SetScrollImmediate(_selected);
@@ -1142,6 +1142,13 @@ _ = StartScanAsync();
             ? _items[_selected].Path
             : null;
 
+        // Load the active collection once per filter pass instead of reading disk per item.
+        HashSet<string>? activeCollectionPaths = null;
+        if (_collectionMode is not ("all" or "favorites"))
+        {
+            activeCollectionPaths = LoadCollectionPaths(_collectionMode);
+        }
+
         string query = SearchBox.Text.Trim().ToLowerInvariant();
         _items = _allItems
             .Where(item =>
@@ -1151,7 +1158,7 @@ _ = StartScanAsync();
                 {
                     "all" => true,
                     "favorites" => _favorites.Contains(item.Path),
-                    _ => IsInCollection(_collectionMode, item.Path)
+                    _ => activeCollectionPaths is not null && activeCollectionPaths.Contains(item.Path)
                 };
                 if (!collectionMatch)
                 {
@@ -1216,7 +1223,7 @@ _ = StartScanAsync();
         _config.Favorites = _favorites
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        _configStore.Save(_config);
+        SavePickerOwnedConfig();
 
         if (_favOnly)
         {
@@ -1234,28 +1241,47 @@ _ = StartScanAsync();
         string[] modes = { "fill", "fit", "stretch", "center", "tile" };
         int index = Array.IndexOf(modes, _config.FitMode);
         _config.FitMode = modes[(index + 1) % modes.Length];
-        _configStore.Save(_config);
+        SavePickerOwnedConfig();
         ShowToast($"Fit mode: {_config.FitMode}");
         UpdateStatus();
     }
 
-    /// <summary>Returns true when the wallpaper path belongs to the named collection.</summary>
-    private bool IsInCollection(string collectionName, string path)
+    /// <summary>Loads the named collection paths once into a case-insensitive HashSet.</summary>
+    private static HashSet<string>? LoadCollectionPaths(string collectionName)
     {
         if (string.IsNullOrWhiteSpace(collectionName))
         {
-            return false;
+            return null;
         }
 
         var collections = new JsonStore<Dictionary<string, List<string>>>(AppPaths.CollectionsFile).Load();
-        if (collections is null)
+        if (collections is null || !collections.TryGetValue(collectionName, out var paths) || paths is null)
         {
-            return false;
+            return null;
         }
 
-        return collections.TryGetValue(collectionName, out var paths)
-            && paths.Contains(path, StringComparer.OrdinalIgnoreCase);
+        return new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
     }
+
+    /// <summary>Persists only picker-owned fields atomically so concurrent daemon changes are never clobbered.</summary>
+    private void SavePickerOwnedConfig()
+    {
+        _configStore.Update(disk =>
+        {
+            disk.EnsureDefaults();
+            disk.RootFolder = _config.RootFolder;
+            disk.ExtraFolders = [.. (_config.ExtraFolders ?? [])];
+            disk.Favorites = [.. (_config.Favorites ?? [])];
+            disk.LastApplied = _config.LastApplied;
+            disk.FitMode = _config.FitMode;
+            disk.Excluded = [.. (_config.Excluded ?? [])];
+            disk.Collections = [.. (_config.Collections ?? [])];
+            return disk;
+        });
+    }
+
+    /// <summary>Path applied during this picker session, or null when closed without applying.</summary>
+    public string? AppliedPath { get; private set; }
 
     /// <summary>Adds or removes the centered wallpaper from the named collection.</summary>
     private void ToggleCollection(string collectionName)
@@ -1303,7 +1329,7 @@ _ = StartScanAsync();
             .Keys
             .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        _configStore.Save(_config);
+        SavePickerOwnedConfig();
     }
 
     /// <summary>Opens the collection overlay for the centered wallpaper.</summary>
@@ -1467,7 +1493,8 @@ _ = StartScanAsync();
         }
 
         _config.LastApplied = item.Path;
-        _configStore.Save(_config);
+        AppliedPath = item.Path;
+        SavePickerOwnedConfig();
         ShowToast(toast, 1200);
 
         _metaStore.TryGet(item.Key, out ThumbMeta? meta);
@@ -1599,7 +1626,7 @@ _ = StartScanAsync();
 
         _config.RootFolder = _folder;
         _config.LastApplied = "";
-        _configStore.Save(_config);
+        SavePickerOwnedConfig();
 
         _favOnly = false;
         _allItems = new List<WallpaperItem>();
@@ -1746,7 +1773,6 @@ private void Window_Loaded(object sender, RoutedEventArgs e)
         _thumbCache.ThumbCompleted -= OnThumbCompleted;
         _thumbCache.Dispose();
         _metaStore.Flush();
-        _configStore.Save(_config);
         _scanCts?.Dispose();
         _scanCts = null;
     }

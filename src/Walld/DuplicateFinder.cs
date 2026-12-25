@@ -45,8 +45,11 @@ internal sealed class DuplicateFinder : Form
         // Window icon from the embedded ApplicationIcon in the exe.
         try
         {
-            var exeLocation = System.Reflection.Assembly.GetEntryAssembly()!.Location;
-            Icon = Icon.ExtractAssociatedIcon(exeLocation);
+            var exeLocation = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exeLocation))
+            {
+                Icon = Icon.ExtractAssociatedIcon(exeLocation);
+            }
         }
         catch { }
 
@@ -80,7 +83,7 @@ internal sealed class DuplicateFinder : Form
         _recycleBtn.Click += OnRecycle;
         _removeBtn.Click += OnRemoveFromLibrary;
         _closeBtn.Click += (_, _) => Close();
-        _list.ItemCheck += (_, _) => UpdateButtonStates();
+        _list.ItemCheck += OnItemCheck;
 
         var bottom = new Panel { Dock = DockStyle.Bottom, Height = 110, Padding = new Padding(8) };
         bottom.Controls.Add(_closeBtn);
@@ -95,6 +98,22 @@ internal sealed class DuplicateFinder : Form
         Load += async (_, _) => await ScanAndFindDuplicatesAsync();
     }
 
+    private void OnItemCheck(object? sender, ItemCheckEventArgs e)
+    {
+        if (e.Index >= 0 && e.Index < _list.Items.Count && _list.Items[e.Index].Tag is not string)
+        {
+            // Separator rows must never be checkable.
+            e.NewValue = CheckState.Unchecked;
+        }
+
+        if (!IsDisposed && IsHandleCreated)
+        {
+            BeginInvoke(UpdateButtonStates);
+        }
+    }
+
+    private sealed record DuplicateGroup(string Hash, long Size, List<WallpaperFile> Files);
+
     private async Task ScanAndFindDuplicatesAsync()
     {
         try
@@ -102,89 +121,145 @@ internal sealed class DuplicateFinder : Form
             _progress.Visible = true;
             _progress.Style = ProgressBarStyle.Marquee;
 
-            // 1. Scan all folders for images.
-            var allFiles = new List<WallpaperFile>();
-            foreach (string folder in _folders)
+            // Run filesystem scanning, hashing, and missing-entry checks off the UI thread.
+            var (dupGroups, missingEntries) = await Task.Run(() =>
             {
-                allFiles.AddRange(WallpaperLibrary.Scan(folder));
-            }
-
-            // 2. Group by size (skip zero-length).
-            var bySize = allFiles
-                .Where(f => f.Size > 0)
-                .GroupBy(f => f.Size)
-                .Where(g => g.Count() > 1)
-                .ToList();
-
-            // 3. Hash candidates and group by hash.
-            var dupGroups = new List<List<WallpaperFile>>();
-            int scanned = 0;
-            foreach (var sizeGroup in bySize)
-            {
-                var candidates = sizeGroup.ToList();
-                var byHash = new Dictionary<string, List<WallpaperFile>>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (var file in candidates)
+                // 1. Scan all folders and deduplicate overlapping canonical file paths.
+                var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var allFiles = new List<WallpaperFile>();
+                foreach (string folder in _folders)
                 {
-                    scanned++;
-                    string hash = await Task.Run(() => ComputeSha256(file.Path));
-                    if (!byHash.TryGetValue(hash, out var list))
+                    if (string.IsNullOrWhiteSpace(folder))
                     {
-                        list = [];
-                        byHash[hash] = list;
+                        continue;
                     }
-                    list.Add(file);
+
+                    foreach (WallpaperFile file in WallpaperLibrary.Scan(folder))
+                    {
+                        string canonical;
+                        try
+                        {
+                            canonical = Path.GetFullPath(file.Path);
+                        }
+                        catch
+                        {
+                            canonical = file.Path;
+                        }
+
+                        if (seenPaths.Add(canonical))
+                        {
+                            allFiles.Add(file);
+                        }
+                    }
                 }
 
-                foreach (var kvp in byHash)
+                // 2. Group by size (skip zero-length).
+                var bySize = allFiles
+                    .Where(f => f.Size > 0)
+                    .GroupBy(f => f.Size)
+                    .Where(g => g.Count() > 1)
+                    .ToList();
+
+                // 3. Hash candidates and group by hash (preserving hash for UI display).
+                var groups = new List<DuplicateGroup>();
+                foreach (var sizeGroup in bySize)
                 {
-                    if (kvp.Value.Count > 1)
-                        dupGroups.Add(kvp.Value);
-                }
-            }
+                    var byHash = new Dictionary<string, List<WallpaperFile>>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var file in sizeGroup)
+                    {
+                        string hash;
+                        try
+                        {
+                            hash = ComputeSha256(file.Path);
+                        }
+                        catch (Exception ex)
+                        {
+                            SimpleLogger.Warn($"Duplicate finder skipped unreadable file '{file.Path}': {ex.Message}");
+                            continue;
+                        }
 
-            // 4. Find missing entries in collections and history.
-            var missing = new List<string>();
-            var collections = _collectionsStore.Load() ?? new Dictionary<string, List<string>>();
-            foreach (var kvp in collections)
+                        if (!byHash.TryGetValue(hash, out var list))
+                        {
+                            list = [];
+                            byHash[hash] = list;
+                        }
+                        list.Add(file);
+                    }
+
+                    foreach (var kvp in byHash)
+                    {
+                        if (kvp.Value.Count > 1)
+                        {
+                            groups.Add(new DuplicateGroup(kvp.Key, kvp.Value[0].Size, kvp.Value));
+                        }
+                    }
+                }
+
+                // 4. Find missing entries in collections and history (including per-monitor Sets).
+                var missing = new List<string>();
+                var collections = _collectionsStore.Load() ?? new Dictionary<string, List<string>>();
+                foreach (var kvp in collections)
+                {
+                    foreach (string path in kvp.Value ?? [])
+                    {
+                        try { if (!File.Exists(path)) missing.Add(path); } catch { missing.Add(path); }
+                    }
+                }
+
+                try
+                {
+                    HistoryData history = _historyStore.Load();
+                    foreach (string path in history.Paths ?? new List<string>())
+                    {
+                        try { if (!File.Exists(path)) missing.Add(path); } catch { missing.Add(path); }
+                    }
+
+                    foreach (var set in history.Sets ?? new List<Dictionary<string, string>>())
+                    {
+                        if (set is null) continue;
+                        foreach (string path in set.Values)
+                        {
+                            try { if (!File.Exists(path)) missing.Add(path); } catch { missing.Add(path); }
+                        }
+                    }
+                }
+                catch { }
+
+                var distinctMissing = missing.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                return (groups, distinctMissing);
+            });
+
+            if (IsDisposed || !IsHandleCreated)
             {
-                foreach (string path in kvp.Value)
-                {
-                    try { if (!File.Exists(path)) missing.Add(path); } catch { missing.Add(path); }
-                }
+                return;
             }
+
+            _missingEntries = missingEntries;
+
+            // 5. Populate UI on the UI thread (no disk I/O or hashing here).
+            _list.BeginUpdate();
             try
-            {
-                HistoryData history = _historyStore.Load();
-                foreach (string path in history.Paths ?? new List<string>())
-                {
-                    try { if (!File.Exists(path)) missing.Add(path); } catch { missing.Add(path); }
-                }
-            }
-            catch { }
-            _missingEntries = missing.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-
-            // 5. Populate UI on the UI thread.
-            Invoke(() =>
             {
                 _progress.Visible = false;
                 _status.Text = $"Found {dupGroups.Count} duplicate group(s) and {_missingEntries.Count} missing entr(y/ies).";
 
                 foreach (var group in dupGroups)
                 {
-                    string hash = ComputeSha256(group[0].Path);
-                    long size = group[0].Size;
-                    foreach (var file in group)
+                    for (int i = 0; i < group.Files.Count; i++)
                     {
-                        var item = new ListViewItem(new[] { "Duplicate", file.Path, FormatSize(size), hash })
+                        var file = group.Files[i];
+                        var item = new ListViewItem(new[] { "Duplicate", file.Path, FormatSize(group.Size), group.Hash })
                         {
                             Tag = file.Path,
-                            Checked = true
+                            // Keep index 0 (the first copy) unchecked by default to prevent deleting all copies.
+                            Checked = i > 0,
                         };
                         _list.Items.Add(item);
                         _allItems.Add(item);
                     }
-                    _list.Items.Add(new ListViewItem(new string[] { "", "", "", "" })); // separator
+
+                    // Separator row (Tag is intentionally null; handled safely everywhere).
+                    _list.Items.Add(new ListViewItem(new[] { "", "", "", "" }));
                 }
 
                 foreach (string path in _missingEntries)
@@ -197,18 +272,22 @@ internal sealed class DuplicateFinder : Form
                     _list.Items.Add(item);
                     _allItems.Add(item);
                 }
+            }
+            finally
+            {
+                _list.EndUpdate();
+            }
 
-                UpdateButtonStates();
-            });
+            UpdateButtonStates();
         }
         catch (Exception ex)
         {
-            Invoke(() =>
+            SimpleLogger.Error("Duplicate finder scan failed", ex);
+            if (!IsDisposed && IsHandleCreated)
             {
                 _progress.Visible = false;
                 _status.Text = "Scan failed: " + ex.Message;
-                SimpleLogger.Error("Duplicate finder scan failed", ex);
-            });
+            }
         }
     }
 
@@ -235,15 +314,36 @@ internal sealed class DuplicateFinder : Form
 
     private void UpdateButtonStates()
     {
-        int checkedCount = _list.Items.Cast<ListViewItem>().Count(i => i.Checked);
-        _recycleBtn.Enabled = checkedCount > 0;
-        _removeBtn.Enabled = checkedCount > 0 && _missingEntries.Count > 0;
+        int dupChecked = 0;
+        int missingChecked = 0;
+        foreach (ListViewItem item in _list.Items)
+        {
+            if (!item.Checked || item.Tag is not string)
+            {
+                continue;
+            }
+
+            if (item.Text == "Duplicate")
+            {
+                dupChecked++;
+            }
+            else if (item.Text == "Missing")
+            {
+                missingChecked++;
+            }
+        }
+
+        _recycleBtn.Enabled = dupChecked > 0;
+        _removeBtn.Enabled = missingChecked > 0;
     }
 
     private void OnRecycle(object? sender, EventArgs e)
     {
-        var toRecycle = _list.Items.Cast<ListViewItem>()
-            .Where(i => i.Checked && i.Text == "Duplicate")
+        var checkedDups = _list.Items.Cast<ListViewItem>()
+            .Where(i => i.Checked && i.Text == "Duplicate" && i.Tag is string)
+            .ToList();
+
+        var toRecycle = checkedDups
             .Select(i => (string)i.Tag!)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -253,9 +353,20 @@ internal sealed class DuplicateFinder : Form
             return;
         }
 
+        // Warn if the user manually checked every copy of any duplicate hash group.
+        var toRecycleSet = new HashSet<string>(toRecycle, StringComparer.OrdinalIgnoreCase);
+        int allDeletedGroups = _list.Items.Cast<ListViewItem>()
+            .Where(i => i.Text == "Duplicate" && i.Tag is string && i.SubItems.Count > 3)
+            .GroupBy(i => i.SubItems[3].Text, StringComparer.OrdinalIgnoreCase)
+            .Count(g => g.All(item => toRecycleSet.Contains((string)item.Tag!)));
+
+        string warning = allDeletedGroups > 0
+            ? $"WARNING: All copies are checked in {allDeletedGroups} duplicate group(s).\n\n"
+            : string.Empty;
+
         var result = MessageBox.Show(
             this,
-            $"Send {toRecycle.Count} file(s) to the Recycle Bin?\n\nThis cannot be undone easily.",
+            $"{warning}Send {toRecycle.Count} file(s) to the Recycle Bin?\n\nThis cannot be undone easily.",
             "WallpaperSuite",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning,
@@ -267,7 +378,7 @@ internal sealed class DuplicateFinder : Form
         }
 
         // Build multi-string: path1\0path2\0\0
-        StringBuilder sb = new();
+        var sb = new StringBuilder();
         foreach (string path in toRecycle)
         {
             sb.Append(path);
@@ -286,24 +397,55 @@ internal sealed class DuplicateFinder : Form
         try
         {
             int rc = SHFileOperation(ref op);
-            if (rc != 0 && !op.fAnyOperationsAborted)
+            if (rc != 0 || op.fAnyOperationsAborted)
             {
-                SimpleLogger.Warn($"SHFileOperation returned {rc}");
+                string detail = op.fAnyOperationsAborted
+                    ? "The Recycle Bin operation was cancelled."
+                    : $"SHFileOperation failed with error code {rc}.";
+                SimpleLogger.Warn($"DuplicateFinder recycle incomplete: {detail}");
+                MessageBox.Show(this, detail, "WallpaperSuite", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
 
-            // Remove recycled items from the list.
-            var recycled = new HashSet<string>(toRecycle, StringComparer.OrdinalIgnoreCase);
-            for (int i = _list.Items.Count - 1; i >= 0; i--)
-            {
-                if (_list.Items[i] is ListViewItem item && recycled.Contains((string)item.Tag!))
+            // Only remove items that were actually recycled (no longer exist on disk).
+            var recycled = new HashSet<string>(
+                toRecycle.Where(path =>
                 {
-                    _list.Items.RemoveAt(i);
-                }
-            }
-            _allItems.RemoveAll(a => recycled.Contains((string)a.Tag!));
-            UpdateButtonStates();
+                    try
+                    {
+                        return !File.Exists(path);
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }),
+                StringComparer.OrdinalIgnoreCase);
 
-            SimpleLogger.Info($"Recycled {toRecycle.Count} duplicate file(s)");
+            if (recycled.Count > 0)
+            {
+                _list.BeginUpdate();
+                try
+                {
+                    for (int i = _list.Items.Count - 1; i >= 0; i--)
+                    {
+                        if (_list.Items[i].Tag is string tag && recycled.Contains(tag))
+                        {
+                            _list.Items.RemoveAt(i);
+                        }
+                    }
+
+                    RemoveDanglingSeparators();
+                }
+                finally
+                {
+                    _list.EndUpdate();
+                }
+
+                _allItems.RemoveAll(a => a.Tag is string tag && recycled.Contains(tag));
+                SimpleLogger.Info($"Recycled {recycled.Count} of {toRecycle.Count} duplicate file(s)");
+            }
+
+            UpdateButtonStates();
         }
         catch (Exception ex)
         {
@@ -322,7 +464,7 @@ internal sealed class DuplicateFinder : Form
     private void OnRemoveFromLibrary(object? sender, EventArgs e)
     {
         var toRemove = _list.Items.Cast<ListViewItem>()
-            .Where(i => i.Checked && i.Text == "Missing")
+            .Where(i => i.Checked && i.Text == "Missing" && i.Tag is string)
             .Select(i => (string)i.Tag!)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -347,43 +489,35 @@ internal sealed class DuplicateFinder : Form
 
         try
         {
-            // Remove from collections.
-            var collections = _collectionsStore.Load() ?? new Dictionary<string, List<string>>();
+            var removeSet = new HashSet<string>(toRemove, StringComparer.OrdinalIgnoreCase);
+
+            // Atomically update collections under JsonStore's cross-process mutex.
             bool changed = false;
-            foreach (var kvp in collections.ToList())
+            _collectionsStore.Update(collections =>
             {
-                var original = kvp.Value;
-                var filtered = original.Where(p => !toRemove.Contains(p, StringComparer.OrdinalIgnoreCase)).ToList();
-                if (filtered.Count != original.Count)
+                collections ??= new Dictionary<string, List<string>>();
+                foreach (var kvp in collections.ToList())
                 {
-                    if (filtered.Count == 0)
-                        collections.Remove(kvp.Key);
-                    else
-                        collections[kvp.Key] = filtered;
-                    changed = true;
+                    var original = kvp.Value ?? [];
+                    var filtered = original.Where(p => !removeSet.Contains(p)).ToList();
+                    if (filtered.Count != original.Count)
+                    {
+                        if (filtered.Count == 0)
+                            collections.Remove(kvp.Key);
+                        else
+                            collections[kvp.Key] = filtered;
+                        changed = true;
+                    }
                 }
-            }
-            if (changed)
-            {
-                _collectionsStore.Save(collections);
-            }
+                return collections;
+            });
 
-            // Remove from history.
-            HistoryData history = _historyStore.Load();
-            int histBefore = history.Paths?.Count ?? 0;
-            history.Paths = (history.Paths ?? new List<string>())
-                .Where(p => !toRemove.Contains(p, StringComparer.OrdinalIgnoreCase))
-                .ToList();
-            if (history.Index >= history.Paths.Count)
-                history.Index = history.Paths.Count - 1;
-            if (history.Paths.Count == 0)
-                history.Index = -1;
-            _historyStore.Save(history);
-            bool histChanged = history.Paths.Count != histBefore;
+            // Use HistoryStore's locked RemovePaths so both Paths and per-monitor Sets are pruned safely.
+            int histRemoved = HistoryStore.RemovePaths(toRemove);
 
-            if (changed || histChanged)
+            if (changed || histRemoved > 0)
             {
-                SimpleLogger.Info($"Removed {toRemove.Count} missing entr(y/ies) from library");
+                SimpleLogger.Info($"Removed {toRemove.Count} missing entr(y/ies) from library (history entries removed: {histRemoved})");
             }
         }
         catch (Exception ex)
@@ -393,18 +527,49 @@ internal sealed class DuplicateFinder : Form
             return;
         }
 
-        // Remove missing items from the list.
-        var removeSet = new HashSet<string>(toRemove, StringComparer.OrdinalIgnoreCase);
+        // Remove missing items from the list safely (ignoring separator rows with null Tag).
+        var removedSet = new HashSet<string>(toRemove, StringComparer.OrdinalIgnoreCase);
+        _list.BeginUpdate();
+        try
+        {
+            for (int i = _list.Items.Count - 1; i >= 0; i--)
+            {
+                if (_list.Items[i].Tag is string tag && removedSet.Contains(tag))
+                {
+                    _list.Items.RemoveAt(i);
+                }
+            }
+
+            RemoveDanglingSeparators();
+        }
+        finally
+        {
+            _list.EndUpdate();
+        }
+
+        _allItems.RemoveAll(a => a.Tag is string tag && removedSet.Contains(tag));
+        _missingEntries.RemoveAll(m => removedSet.Contains(m));
+        UpdateButtonStates();
+    }
+
+    private void RemoveDanglingSeparators()
+    {
         for (int i = _list.Items.Count - 1; i >= 0; i--)
         {
-            if (_list.Items[i] is ListViewItem item && removeSet.Contains((string)item.Tag!))
+            bool isSeparator = _list.Items[i].Tag is not string;
+            if (!isSeparator)
+            {
+                continue;
+            }
+
+            bool atStart = i == 0;
+            bool atEnd = i == _list.Items.Count - 1;
+            bool prevIsSeparator = i > 0 && _list.Items[i - 1].Tag is not string;
+            if (atStart || atEnd || prevIsSeparator)
             {
                 _list.Items.RemoveAt(i);
             }
         }
-        _allItems.RemoveAll(a => removeSet.Contains((string)a.Tag!));
-        _missingEntries.RemoveAll(m => removeSet.Contains(m, StringComparer.OrdinalIgnoreCase));
-        UpdateButtonStates();
     }
 
     // ---- Win32: SHFileOperation for Recycle Bin ----
