@@ -215,6 +215,23 @@ public static class WallpaperApplier
             return false;
         }
 
+        try
+        {
+            var info = new FileInfo(sourcePath);
+            if (info.Length == 0)
+            {
+                errorMessage = "Wallpaper file is empty";
+                return false;
+            }
+
+            using var probe = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException)
+        {
+            errorMessage = $"Wallpaper file cannot be read: {ex.Message}";
+            return false;
+        }
+
         string targetPath = sourcePath;
         if (!NativeExtensions.Contains(Path.GetExtension(sourcePath)))
         {

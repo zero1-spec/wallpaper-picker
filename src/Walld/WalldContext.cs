@@ -304,11 +304,15 @@ internal sealed class WalldContext : ApplicationContext
 
         try
         {
+            if (_config.LiveWallpaperEnabled)
+            {
+                return;
+            }
+
             // Smart pause: skip when fullscreen app or battery saver is active.
             var (skip, reason) = SmartPause.ShouldSkipTick(_config);
             if (skip)
             {
-                ReconfigureAutoChangeTimer();
                 return;
             }
 

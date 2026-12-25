@@ -8,7 +8,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
-using System.Windows.Threading;
 using WallpaperSuite.Core;
 using WallpaperSuite.Core.Themes;
 
@@ -614,14 +613,18 @@ internal sealed class GridRowPresenter : StackPanel
         Unloaded += (_, _) => UnbindRow();
     }
 
+    private void OnCardClicked(WallpaperItem item) => _host?.OnTileClicked(item);
+
+    private void OnCardHovered(int index) => _host?.OnTileHover(index);
+
     private void UnbindRow()
     {
         GridRowHost? host = _host;
-        if (host is null) return;
-
         foreach (GridTileCard card in _rowCards)
         {
-            if (card.BoundKey is { } key)
+            card.Clicked -= OnCardClicked;
+            card.Hovered -= OnCardHovered;
+            if (host is not null && card.BoundKey is { } key)
             {
                 host.UnregisterVisibleCard(key, card);
             }
@@ -644,8 +647,6 @@ internal sealed class GridRowPresenter : StackPanel
         while (_rowCards.Count < row.Items.Count)
         {
             var card = ClassicGridWindow.CreateCard(row.Items[_rowCards.Count]);
-            card.Clicked += item => _host?.OnTileClicked(item);
-            card.Hovered += idx => _host?.OnTileHover(idx);
             _rowCards.Add(card);
             Children.Add(card);
         }
@@ -659,6 +660,8 @@ internal sealed class GridRowPresenter : StackPanel
                 int globalIndex = row.StartIndex + i;
                 card.Visibility = Visibility.Visible;
                 card.Bind(item, globalIndex);
+                card.Clicked += OnCardClicked;
+                card.Hovered += OnCardHovered;
                 host.RegisterVisibleCard(item.Key, card, globalIndex);
             }
             else

@@ -23,7 +23,11 @@ internal static class AutoStart
         if (enabled)
         {
             // Always quote the CURRENT walld.exe path; never hardcode an install location.
-            var exePath = Environment.ProcessPath ?? string.Empty;
+            string? exePath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                throw new InvalidOperationException("Cannot determine executable path for autostart.");
+            }
             key.SetValue(ValueName, $"\"{exePath}\" --background", RegistryValueKind.String);
         }
         else

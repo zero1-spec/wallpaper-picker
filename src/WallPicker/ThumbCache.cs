@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using WallpaperSuite.Core;
@@ -15,6 +17,8 @@ public sealed class ThumbCache : IDisposable
     public const int MaxCachedInRam = 56;
     private const int JpegQuality = 85;
     private const int PrewarmPriority = 10_000;
+    private const int MaxDiskCacheFiles = 2000;
+    private const int MaxTempFileAgeMinutes = 10;
 
     private sealed record ThumbRequest(WallpaperItem Item, int Generation, bool StoreOnly);
 
@@ -35,6 +39,7 @@ public sealed class ThumbCache : IDisposable
     private readonly PriorityQueue<ThumbRequest, int> _queue = new();
     private readonly Thread[] _workers;
     private int _generation;
+    private int _pruneStarted;
     private bool _disposed;
 
     public event Action<string, BitmapSource?, ThumbMeta?, bool>? ThumbCompleted;
@@ -155,7 +160,10 @@ public sealed class ThumbCache : IDisposable
             bool added = false;
             foreach (WallpaperItem item in allItems)
             {
-                if (_warmed.Contains(item.Key) || _failed.Contains(item.Key))
+                if (_warmed.Contains(item.Key)
+                    || _pending.Contains(item.Key)
+                    || _ramMap.ContainsKey(item.Key)
+                    || _failed.Contains(item.Key))
                 {
                     continue;
                 }
@@ -175,6 +183,88 @@ public sealed class ThumbCache : IDisposable
             {
                 Monitor.PulseAll(_queueLock);
             }
+        }
+
+        if (Interlocked.CompareExchange(ref _pruneStarted, 1, 0) == 0)
+        {
+            _ = Task.Run(() => PruneStaleCache(MaxDiskCacheFiles, MaxTempFileAgeMinutes));
+        }
+    }
+
+    /// <summary>
+    /// Removes stale temporary files and trims oldest excess thumbnail JPEGs beyond
+    /// <paramref name="maxFiles"/> while skipping currently wanted entries.
+    /// </summary>
+    public void PruneStaleCache(int maxFiles = MaxDiskCacheFiles, int maxTempAgeMinutes = MaxTempFileAgeMinutes)
+    {
+        if (_disposed || !Directory.Exists(AppPaths.ThumbsDir))
+        {
+            return;
+        }
+
+        try
+        {
+            DateTime tempCutoffUtc = DateTime.UtcNow.AddMinutes(-Math.Max(1, maxTempAgeMinutes));
+            foreach (string tmp in Directory.EnumerateFiles(AppPaths.ThumbsDir, "*.tmp"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(tmp) < tempCutoffUtc)
+                    {
+                        File.Delete(tmp);
+                    }
+                }
+                catch
+                {
+                    // Ignore locked or already-removed temp files.
+                }
+            }
+
+            if (maxFiles <= 0)
+            {
+                return;
+            }
+
+            List<FileInfo> jpgs = new DirectoryInfo(AppPaths.ThumbsDir)
+                .EnumerateFiles("*.jpg")
+                .ToList();
+            if (jpgs.Count <= maxFiles)
+            {
+                return;
+            }
+
+            HashSet<string> wanted = _wantedSnapshot;
+            jpgs.Sort((a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+            int toDelete = jpgs.Count - maxFiles;
+            int deleted = 0;
+
+            foreach (FileInfo file in jpgs)
+            {
+                if (deleted >= toDelete || _disposed)
+                {
+                    break;
+                }
+
+                string key = Path.GetFileNameWithoutExtension(file.Name);
+                if (wanted.Contains(key))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    file.Delete();
+                    deleted++;
+                }
+                catch
+                {
+                    // Ignore locked or already-removed files.
+                }
+            }
+        }
+        catch
+        {
+            // Cache pruning is best-effort and must never crash the picker.
         }
     }
 
@@ -405,7 +495,7 @@ public sealed class ThumbCache : IDisposable
 
     private static void SaveJpegAtomically(BitmapSource bitmap, string thumbPath)
     {
-        string tmpPath = $"{thumbPath}.{Environment.CurrentManagedThreadId}.tmp";
+        string tmpPath = $"{thumbPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
             var encoder = new JpegBitmapEncoder { QualityLevel = JpegQuality };

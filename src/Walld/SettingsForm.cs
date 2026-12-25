@@ -104,6 +104,8 @@ internal sealed class SettingsForm : Form
 
     private readonly Button _saveButton = new() { Text = "Save", AutoSize = true };
     private readonly Button _cancelButton = new() { Text = "Cancel", AutoSize = true };
+    private readonly List<Font> _ownedFonts = new();
+    private Icon? _ownedIcon;
 
     internal bool ExcludedCleared { get; private set; }
 
@@ -127,10 +129,14 @@ internal sealed class SettingsForm : Form
         // Window icon from the embedded ApplicationIcon in the exe.
         try
         {
-            var exeLocation = Environment.ProcessPath ?? System.Reflection.Assembly.GetEntryAssembly()?.Location;
+            string? exeLocation = Environment.ProcessPath;
             if (!string.IsNullOrEmpty(exeLocation))
             {
-                Icon = Icon.ExtractAssociatedIcon(exeLocation);
+                _ownedIcon = Icon.ExtractAssociatedIcon(exeLocation);
+                if (_ownedIcon is not null)
+                {
+                    Icon = _ownedIcon;
+                }
             }
         }
         catch { }
@@ -510,13 +516,18 @@ internal sealed class SettingsForm : Form
         return row;
     }
 
-    private static Label Heading(string text) => new()
+    private Label Heading(string text)
     {
-        Text = text,
-        AutoSize = true,
-        Font = new Font(SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont, FontStyle.Bold),
-        Margin = new Padding(0, 10, 0, 2),
-    };
+        var font = new Font(SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont, FontStyle.Bold);
+        _ownedFonts.Add(font);
+        return new Label
+        {
+            Text = text,
+            AutoSize = true,
+            Font = font,
+            Margin = new Padding(0, 10, 0, 2),
+        };
+    }
 
     private static Label Hint(string text) => new()
     {
@@ -763,7 +774,17 @@ internal sealed class SettingsForm : Form
         string root = _rootFolderBox.Text.Trim();
         string day = _dayFolderBox.Text.Trim();
         string night = _nightFolderBox.Text.Trim();
-        foreach ((string path, string label) in new[] { (root, "Main folder"), (day, "Day folder"), (night, "Night folder") })
+        foreach ((string path, string label) in new[]
+        {
+            (root, "Main folder"),
+            (day, "Day folder"),
+            (night, "Night folder"),
+            (_weatherClearBox.Text.Trim(), "Weather Clear folder"),
+            (_weatherCloudyBox.Text.Trim(), "Weather Cloudy folder"),
+            (_weatherRainBox.Text.Trim(), "Weather Rain folder"),
+            (_weatherSnowBox.Text.Trim(), "Weather Snow folder"),
+            (_weatherStormBox.Text.Trim(), "Weather Storm folder"),
+        })
         {
             if (path.Length > 0 && !Directory.Exists(path))
             {
@@ -772,9 +793,31 @@ internal sealed class SettingsForm : Form
             }
         }
 
+        foreach (string extra in _extraFoldersList.Items.Cast<string>())
+        {
+            string trimmed = extra.Trim();
+            if (trimmed.Length > 0 && !Directory.Exists(trimmed))
+            {
+                Warn($"Extra folder does not exist:\n\n{trimmed}");
+                return;
+            }
+        }
+
         if (_dayNightEnabled.Checked && day.Length == 0 && night.Length == 0)
         {
             Warn("Choose a day folder, a night folder, or both — or turn off day and night folders.");
+            return;
+        }
+
+        string livePath = _livePathBox.Text.Trim();
+        if (_liveEnabled.Checked && livePath.Length == 0)
+        {
+            Warn("Choose a video file for the live wallpaper, or turn off live wallpaper.");
+            return;
+        }
+        if (livePath.Length > 0 && !File.Exists(livePath))
+        {
+            Warn($"Live wallpaper video file does not exist:\n\n{livePath}");
             return;
         }
 
@@ -984,5 +1027,21 @@ internal sealed class SettingsForm : Form
             .Where(group => group.Count() > 1)
             .Select(group => $"{group.Key} ({string.Join(", ", group.Select(entry => entry.Label))})")
             .ToList();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            foreach (Font font in _ownedFonts)
+            {
+                font.Dispose();
+            }
+            _ownedFonts.Clear();
+            _ownedIcon?.Dispose();
+            _ownedIcon = null;
+        }
+
+        base.Dispose(disposing);
     }
 }

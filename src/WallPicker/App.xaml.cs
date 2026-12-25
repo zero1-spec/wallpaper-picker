@@ -290,6 +290,11 @@ public partial class App : System.Windows.Application
     /// </summary>
     private static void ForceForeground(IntPtr hwnd)
     {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
         IntPtr foreground = NativeMethods.GetForegroundWindow();
         uint foregroundThread = foreground == IntPtr.Zero
             ? 0

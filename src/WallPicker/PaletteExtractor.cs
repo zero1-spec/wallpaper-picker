@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -157,9 +158,14 @@ public static class PaletteExtractor
             return false;
         }
 
-        int r = Convert.ToInt32(hex.Substring(1, 2), 16);
-        int g = Convert.ToInt32(hex.Substring(3, 2), 16);
-        int b = Convert.ToInt32(hex.Substring(5, 2), 16);
+        ReadOnlySpan<char> span = hex.AsSpan();
+        if (!int.TryParse(span.Slice(1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int r)
+            || !int.TryParse(span.Slice(3, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int g)
+            || !int.TryParse(span.Slice(5, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int b))
+        {
+            return false;
+        }
+
         double lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
         return lum > 0.55;
     }

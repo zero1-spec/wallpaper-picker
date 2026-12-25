@@ -1,6 +1,5 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Reflection;
 
 namespace Walld;
 
@@ -18,12 +17,11 @@ internal static class TrayIconFactory
         // Try to load the embedded ApplicationIcon from the exe.
         try
         {
-            var assembly = Assembly.GetEntryAssembly();
-            if (assembly is null)
+            string? exeLocation = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exeLocation))
             {
-                throw new InvalidOperationException("No entry assembly");
+                throw new InvalidOperationException("No executable path");
             }
-            var exeLocation = assembly.Location;
             using var exeIcon = Icon.ExtractAssociatedIcon(exeLocation);
             if (exeIcon is null)
             {
@@ -68,10 +66,11 @@ internal static class TrayIconFactory
                 LinearGradientMode.ForwardDiagonal);
             graphics.FillPath(brush, background);
 
+            using var font = new Font("Segoe UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel);
             TextRenderer.DrawText(
                 graphics,
                 "W",
-                new Font("Segoe UI", 14f, FontStyle.Bold, GraphicsUnit.Pixel),
+                font,
                 new Rectangle(0, 0, size, size),
                 Color.White,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);

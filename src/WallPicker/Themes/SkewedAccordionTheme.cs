@@ -8,7 +8,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
-using System.Windows.Threading;
 using WallpaperSuite.Core;
 using WallpaperSuite.Core.Themes;
 
@@ -445,7 +444,6 @@ internal sealed class SkewedAccordionWindow : Window
         int visibleCount = last - first + 1;
         Span<double> widths = stackalloc double[visibleCount];
         Span<double> weights = stackalloc double[visibleCount];
-        double totalLayoutWidth = 0;
         double effectiveStride = SlantOffset - SliceGap;
 
         for (int k = 0; k < visibleCount; k++)
@@ -457,7 +455,6 @@ internal sealed class SkewedAccordionWindow : Window
             w = w * w * (3.0 - 2.0 * w);
             weights[k] = w;
             widths[k] = CollapsedWidth + (_expandedWidth - CollapsedWidth) * w;
-            totalLayoutWidth += widths[k] - (k > 0 ? effectiveStride : 0);
         }
 
         // Anchor the scroll-center item near the horizontal center of the canvas.

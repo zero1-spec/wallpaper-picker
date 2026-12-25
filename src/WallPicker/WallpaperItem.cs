@@ -33,7 +33,21 @@ public sealed class WallpaperItem
 
     public static string ComputeKey(string path, long mtimeNs, long size)
     {
-        byte[] utf8 = Encoding.UTF8.GetBytes($"{path}|{mtimeNs}|{size}");
+        string normalizedPath = path;
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                normalizedPath = System.IO.Path.GetFullPath(path);
+            }
+            catch
+            {
+                // Keep original path if it contains invalid characters.
+            }
+            normalizedPath = normalizedPath.ToUpperInvariant();
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes($"{normalizedPath}|{mtimeNs}|{size}");
         byte[] hash = MD5.HashData(utf8);
         return Convert.ToHexString(hash).ToLowerInvariant()[..16];
     }

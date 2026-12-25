@@ -1307,13 +1307,13 @@ public partial class MainWindow : Window
     /// <summary>Path applied during this picker session, or null when closed without applying.</summary>
     public string? AppliedPath { get; private set; }
 
-    /// <summary>Adds or removes the centered wallpaper from the named collection.</summary>
-    private void ToggleCollection(string collectionName)
+    /// <summary>Adds or removes the centered wallpaper from the named collection. Returns true when added.</summary>
+    private bool ToggleCollection(string collectionName)
     {
         if (_items.Count == 0 || _selected < 0 || _selected >= _items.Count
             || string.IsNullOrWhiteSpace(collectionName))
         {
-            return;
+            return false;
         }
 
         WallpaperItem item = _items[_selected];
@@ -1354,13 +1354,14 @@ public partial class MainWindow : Window
         if (!saved)
         {
             ShowToast("Could not update collection", 2000);
-            return;
+            return false;
         }
 
         ShowToast(removed ? $"Removed from '{collectionName}'" : $"Added to '{collectionName}'");
 
         // Sync only config.Collections under the config mutex.
         UpdatePickerOwnedConfig(cfg => cfg.Collections = [.. updatedNames]);
+        return !removed;
     }
 
     /// <summary>Opens the collection overlay for the centered wallpaper.</summary>
@@ -1750,24 +1751,7 @@ public partial class MainWindow : Window
         BeginAnimation(UIElement.OpacityProperty, fade);
     }
 
-    private static void ForceForegroundAndFocus(IntPtr hwnd)
-{
-    if (hwnd == IntPtr.Zero) return;
-    IntPtr foreground = GetForegroundWindow();
-    uint foregroundThread = GetWindowThreadProcessId(foreground, out _);
-    uint currentThread = GetCurrentThreadId();
-    if (foregroundThread != currentThread)
-    {
-        AttachThreadInput(foregroundThread, currentThread, true);
-    }
-    SetForegroundWindow(hwnd);
-    if (foregroundThread != currentThread)
-    {
-        AttachThreadInput(foregroundThread, currentThread, false);
-    }
-}
-
-private void Window_Loaded(object sender, RoutedEventArgs e)
+    private void Window_Loaded(object sender, RoutedEventArgs e)
     {
         if (!_initialized)
         {
@@ -1899,23 +1883,6 @@ private void Window_Loaded(object sender, RoutedEventArgs e)
         return brush;
     }
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("kernel32.dll")]
-    private static extern uint GetCurrentThreadId();
-
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWindowPos(
@@ -1934,10 +1901,14 @@ private void Window_Loaded(object sender, RoutedEventArgs e)
             string name = CollectionBox.Text.Trim();
             if (name.Length > 0)
             {
-                ToggleCollection(name);
-                if (_collectionMode == name || (_collectionMode == "all" && name.Length > 0))
+                bool added = ToggleCollection(name);
+                if (added && _collectionMode == "all")
                 {
                     SetCollectionMode(name);
+                }
+                else if (!added && string.Equals(_collectionMode, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    ApplyFilter();
                 }
             }
             HideCollectionOverlay();

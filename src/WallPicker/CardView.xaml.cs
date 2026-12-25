@@ -22,6 +22,7 @@ public partial class CardView : System.Windows.Controls.UserControl
     private static bool _shimmerRunning;
 
     private const double HoverLift = 22.0;
+    private const int MaxBrushCacheEntries = 256;
 
     private readonly Border[] _swatches;
     private readonly TextBlock[] _hexes;
@@ -353,6 +354,10 @@ public partial class CardView : System.Windows.Controls.UserControl
         {
             var color = (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(hex);
             SolidColorBrush brush = FreezeBrush(color);
+            if (BrushCache.Count >= MaxBrushCacheEntries)
+            {
+                BrushCache.Clear();
+            }
             BrushCache[hex] = brush;
             return brush;
         }

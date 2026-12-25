@@ -1,6 +1,10 @@
 # Build output
 [Bb]in/
 [Oo]bj/
+dist/
+publish/
+artifacts/
+installer/Output/
 
 # Visual Studio cache
 .vs/
@@ -13,25 +17,16 @@
 .idea/
 .vscode/
 
-# Publish output
-publish/
-artifacts/
-
-# OS
+# OS & temp artifacts
 Thumbs.db
 desktop.ini
+*.tmp
+*.log
+*.bak
 
 # Release zips
 *.zip
 
-bin/
-obj/
-dist/
-installer/Output/
-.vs/
-*.user
-
 # Local tools and test files
 .kilo/
-*.bak
 sample.mp4
