@@ -37,15 +37,61 @@ internal static class ThemeUiHelpers
         return brush;
     }
 
+    internal static (double ScaleX, double ScaleY) GetMonitorDpiScale(
+        System.Windows.Forms.Screen screen,
+        Visual? fallbackVisual = null)
+    {
+        try
+        {
+            var center = new POINT
+            {
+                X = screen.Bounds.Left + screen.Bounds.Width / 2,
+                Y = screen.Bounds.Top + screen.Bounds.Height / 2,
+            };
+            IntPtr monitor = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+            if (monitor != IntPtr.Zero
+                && GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, out uint dpiX, out uint dpiY) == 0
+                && dpiX > 0
+                && dpiY > 0)
+            {
+                return (dpiX / 96.0, dpiY / 96.0);
+            }
+        }
+        catch
+        {
+            // Fall back to WPF visual DPI if shcore.dll is unavailable.
+        }
+
+        if (fallbackVisual is not null)
+        {
+            try
+            {
+                DpiScale dpi = VisualTreeHelper.GetDpi(fallbackVisual);
+                if (dpi.DpiScaleX > 0 && dpi.DpiScaleY > 0)
+                {
+                    return (dpi.DpiScaleX, dpi.DpiScaleY);
+                }
+            }
+            catch
+            {
+                // Fall back to 96 DPI (1.0x).
+            }
+        }
+
+        return (1.0, 1.0);
+    }
+
     public static void ShowOnCursorMonitor(Window window)
     {
         var screen = System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position);
+        var (scaleX, scaleY) = GetMonitorDpiScale(screen, window);
+
         window.WindowStartupLocation = WindowStartupLocation.Manual;
         window.WindowState = WindowState.Normal;
-        window.Left = screen.Bounds.Left;
-        window.Top = screen.Bounds.Top;
-        window.Width = screen.Bounds.Width;
-        window.Height = screen.Bounds.Height;
+        window.Left = screen.Bounds.Left / scaleX;
+        window.Top = screen.Bounds.Top / scaleY;
+        window.Width = screen.Bounds.Width / scaleX;
+        window.Height = screen.Bounds.Height / scaleY;
         window.Show();
 
         IntPtr hwnd = new WindowInteropHelper(window).Handle;
@@ -234,6 +280,22 @@ internal static class ThemeUiHelpers
             return null;
         }
     }
+
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const int MDT_EFFECTIVE_DPI = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -20,7 +20,6 @@ internal sealed class DuplicateFinder : Form
 {
     private readonly List<string> _folders;
     private readonly JsonStore<Dictionary<string, List<string>>> _collectionsStore = new(AppPaths.CollectionsFile);
-    private readonly JsonStore<HistoryData> _historyStore = new(AppPaths.HistoryFile);
 
     private readonly ListView _list;
     private readonly Button _recycleBtn;
@@ -208,19 +207,9 @@ internal sealed class DuplicateFinder : Form
 
                 try
                 {
-                    HistoryData history = _historyStore.Load();
-                    foreach (string path in history.Paths ?? new List<string>())
+                    foreach (string path in HistoryStore.GetTrackedPaths())
                     {
                         try { if (!File.Exists(path)) missing.Add(path); } catch { missing.Add(path); }
-                    }
-
-                    foreach (var set in history.Sets ?? new List<Dictionary<string, string>>())
-                    {
-                        if (set is null) continue;
-                        foreach (string path in set.Values)
-                        {
-                            try { if (!File.Exists(path)) missing.Add(path); } catch { missing.Add(path); }
-                        }
                     }
                 }
                 catch { }
@@ -318,7 +307,12 @@ internal sealed class DuplicateFinder : Form
         int missingChecked = 0;
         foreach (ListViewItem item in _list.Items)
         {
-            if (!item.Checked || item.Tag is not string)
+            if (item.Tag is not string path)
+            {
+                continue;
+            }
+
+            if (!item.Checked)
             {
                 continue;
             }
@@ -339,26 +333,51 @@ internal sealed class DuplicateFinder : Form
 
     private void OnRecycle(object? sender, EventArgs e)
     {
-        var checkedDups = _list.Items.Cast<ListViewItem>()
-            .Where(i => i.Checked && i.Text == "Duplicate" && i.Tag is string)
-            .ToList();
+        var allDupPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var toRecycleSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var groupItems = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
-        var toRecycle = checkedDups
-            .Select(i => (string)i.Tag!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        foreach (ListViewItem item in _list.Items)
+        {
+            if (item.Tag is not string path)
+            {
+                continue;
+            }
 
+            if (item.Text != "Duplicate")
+            {
+                continue;
+            }
+
+            allDupPaths.Add(path);
+            if (item.Checked)
+            {
+                toRecycleSet.Add(path);
+            }
+
+            if (item.SubItems.Count > 3)
+            {
+                string hash = item.SubItems[3].Text;
+                if (!groupItems.TryGetValue(hash, out var list))
+                {
+                    list = [];
+                    groupItems[hash] = list;
+                }
+                list.Add(path);
+            }
+        }
+
+        var toRecycle = toRecycleSet.ToList();
         if (toRecycle.Count == 0)
         {
             return;
         }
 
+        int keepCount = Math.Max(0, allDupPaths.Count - toRecycle.Count);
+
         // Warn if the user manually checked every copy of any duplicate hash group.
-        var toRecycleSet = new HashSet<string>(toRecycle, StringComparer.OrdinalIgnoreCase);
-        int allDeletedGroups = _list.Items.Cast<ListViewItem>()
-            .Where(i => i.Text == "Duplicate" && i.Tag is string && i.SubItems.Count > 3)
-            .GroupBy(i => i.SubItems[3].Text, StringComparer.OrdinalIgnoreCase)
-            .Count(g => g.All(item => toRecycleSet.Contains((string)item.Tag!)));
+        int allDeletedGroups = groupItems.Values
+            .Count(paths => paths.Count > 0 && paths.All(p => toRecycleSet.Contains(p)));
 
         string warning = allDeletedGroups > 0
             ? $"WARNING: All copies are checked in {allDeletedGroups} duplicate group(s).\n\n"
@@ -366,7 +385,7 @@ internal sealed class DuplicateFinder : Form
 
         var result = MessageBox.Show(
             this,
-            $"{warning}Send {toRecycle.Count} file(s) to the Recycle Bin?\n\nThis cannot be undone easily.",
+            $"{warning}Keep {keepCount} duplicate file(s) and send {toRecycle.Count} file(s) to the Recycle Bin?\n\nThis cannot be undone easily.",
             "WallpaperSuite",
             MessageBoxButtons.YesNo,
             MessageBoxIcon.Warning,
@@ -428,7 +447,13 @@ internal sealed class DuplicateFinder : Form
                 {
                     for (int i = _list.Items.Count - 1; i >= 0; i--)
                     {
-                        if (_list.Items[i].Tag is string tag && recycled.Contains(tag))
+                        ListViewItem item = _list.Items[i];
+                        if (item.Tag is not string path)
+                        {
+                            continue;
+                        }
+
+                        if (recycled.Contains(path))
                         {
                             _list.Items.RemoveAt(i);
                         }
@@ -441,7 +466,7 @@ internal sealed class DuplicateFinder : Form
                     _list.EndUpdate();
                 }
 
-                _allItems.RemoveAll(a => a.Tag is string tag && recycled.Contains(tag));
+                _allItems.RemoveAll(a => a.Tag is string path && recycled.Contains(path));
                 SimpleLogger.Info($"Recycled {recycled.Count} of {toRecycle.Count} duplicate file(s)");
             }
 
@@ -463,11 +488,21 @@ internal sealed class DuplicateFinder : Form
 
     private void OnRemoveFromLibrary(object? sender, EventArgs e)
     {
-        var toRemove = _list.Items.Cast<ListViewItem>()
-            .Where(i => i.Checked && i.Text == "Missing" && i.Tag is string)
-            .Select(i => (string)i.Tag!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var removeList = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (ListViewItem item in _list.Items)
+        {
+            if (item.Tag is not string path)
+            {
+                continue;
+            }
+
+            if (item.Checked && item.Text == "Missing")
+            {
+                removeList.Add(path);
+            }
+        }
+
+        var toRemove = removeList.ToList();
 
         if (toRemove.Count == 0)
         {
@@ -534,7 +569,13 @@ internal sealed class DuplicateFinder : Form
         {
             for (int i = _list.Items.Count - 1; i >= 0; i--)
             {
-                if (_list.Items[i].Tag is string tag && removedSet.Contains(tag))
+                ListViewItem item = _list.Items[i];
+                if (item.Tag is not string path)
+                {
+                    continue;
+                }
+
+                if (removedSet.Contains(path))
                 {
                     _list.Items.RemoveAt(i);
                 }
@@ -547,7 +588,7 @@ internal sealed class DuplicateFinder : Form
             _list.EndUpdate();
         }
 
-        _allItems.RemoveAll(a => a.Tag is string tag && removedSet.Contains(tag));
+        _allItems.RemoveAll(a => a.Tag is string path && removedSet.Contains(path));
         _missingEntries.RemoveAll(m => removedSet.Contains(m));
         UpdateButtonStates();
     }

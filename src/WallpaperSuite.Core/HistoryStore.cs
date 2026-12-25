@@ -178,8 +178,47 @@ public static class HistoryStore
             lock (Gate)
             {
                 HistoryData data = LoadNormalized();
-                return data.SetIndex >= 0 ? data.Sets[data.SetIndex] : null;
+                return data.SetIndex >= 0 && data.SetIndex < data.Sets.Count ? data.Sets[data.SetIndex] : null;
             }
+        }
+    }
+
+    /// <summary>
+    /// Returns distinct wallpaper paths referenced in main history (<see cref="HistoryData.Paths"/>)
+    /// and per-monitor history (<see cref="HistoryData.Sets"/>) under the shared lock.
+    /// </summary>
+    public static List<string> GetTrackedPaths()
+    {
+        lock (Gate)
+        {
+            HistoryData data = LoadNormalized();
+            var tracked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string path in data.Paths)
+            {
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    tracked.Add(path);
+                }
+            }
+
+            foreach (var set in data.Sets)
+            {
+                if (set is null)
+                {
+                    continue;
+                }
+
+                foreach (string path in set.Values)
+                {
+                    if (!string.IsNullOrWhiteSpace(path))
+                    {
+                        tracked.Add(path);
+                    }
+                }
+            }
+
+            return [.. tracked];
         }
     }
 
@@ -201,7 +240,7 @@ public static class HistoryStore
         lock (Gate)
         {
             int removed = 0;
-            Store.Update(data =>
+            bool saved = Store.Update(data =>
             {
                 Normalize(data);
 
@@ -269,7 +308,7 @@ public static class HistoryStore
                 return data;
             });
 
-            return removed;
+            return saved ? removed : 0;
         }
     }
 

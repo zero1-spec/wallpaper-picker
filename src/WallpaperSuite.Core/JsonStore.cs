@@ -108,7 +108,7 @@ public sealed class JsonStore<T> where T : class, new()
             }
             else
             {
-                File.Move(tempPath, _filePath);
+                File.Move(tempPath, _filePath, overwrite: true);
             }
 
             tempPath = null;

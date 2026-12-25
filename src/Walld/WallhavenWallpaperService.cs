@@ -235,7 +235,7 @@ internal sealed class WallhavenWallpaperService : IDisposable
             foreach (JsonElement item in data.EnumerateArray())
             {
                 string id = item.TryGetProperty("id", out JsonElement idEl) ? idEl.GetString() ?? "" : "";
-                if (id.Length == 0 || IsSaved(id))
+                if (!IsValidId(id) || IsSaved(id))
                 {
                     continue;
                 }
@@ -332,7 +332,7 @@ internal sealed class WallhavenWallpaperService : IDisposable
         foreach (JsonElement item in data.EnumerateArray())
         {
             string id = item.TryGetProperty("id", out JsonElement idEl) ? idEl.GetString() ?? "" : "";
-            if (id.Length == 0 || IsSaved(id))
+            if (!IsValidId(id) || IsSaved(id))
             {
                 continue;
             }
@@ -431,8 +431,16 @@ internal sealed class WallhavenWallpaperService : IDisposable
         return ext.Length == 0 ? "" : candidate!;
     }
 
+    private static bool IsValidId(string id)
+        => id.Length > 0 && id.All(char.IsAsciiLetterOrDigit);
+
     private static bool IsSaved(string id)
     {
+        if (!IsValidId(id))
+        {
+            return false;
+        }
+
         try
         {
             return Directory.EnumerateFiles(AppPaths.WallhavenDir, $"*_{id}.*").Any();

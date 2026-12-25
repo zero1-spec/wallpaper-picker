@@ -203,40 +203,40 @@ public partial class MainWindow : Window
 
         _currentPath = GetOnScreenWallpaper() ?? (string.IsNullOrWhiteSpace(_config.LastApplied) ? null : _config.LastApplied);
 
+        var (scaleX, scaleY) = Themes.ThemeUiHelpers.GetMonitorDpiScale(screen, this);
+
         WindowStartupLocation = WindowStartupLocation.Manual;
-        Left = screen.Bounds.Left;
-        Top = screen.Bounds.Top;
-        Width = screen.Bounds.Width;
-        Height = screen.Bounds.Height;
+        Left = screen.Bounds.Left / scaleX;
+        Top = screen.Bounds.Top / scaleY;
+        Width = screen.Bounds.Width / scaleX;
+        Height = screen.Bounds.Height / scaleY;
         Opacity = 0;
 
-Show();
+        Show();
 
-IntPtr hwnd = new WindowInteropHelper(this).Handle;
-if (hwnd != IntPtr.Zero)
-{
-    SetWindowPos(
-        hwnd,
-        IntPtr.Zero,
-        screen.Bounds.Left,
-        screen.Bounds.Top,
-        screen.Bounds.Width,
-        screen.Bounds.Height,
-        0x0004);
-// replaced below
-}
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            SetWindowPos(
+                hwnd,
+                IntPtr.Zero,
+                screen.Bounds.Left,
+                screen.Bounds.Top,
+                screen.Bounds.Width,
+                screen.Bounds.Height,
+                0x0004); // SWP_NOZORDER
+        }
 
-RecalcMetrics();
-UpdateCards();
+        RecalcMetrics();
+        UpdateCards();
 
+        Activate();
+        Focus();
+        PickerFocus.Take(this);
+        Keyboard.Focus(this);
 
-Activate();
-Focus();
-PickerFocus.Take(this);
-Keyboard.Focus(this);
-
-BeginIntroAnimation();
-_ = StartScanAsync();
+        BeginIntroAnimation();
+        _ = StartScanAsync();
     }
 
     private void BeginIntroAnimation()
@@ -372,16 +372,27 @@ _ = StartScanAsync();
                 continue;
             }
 
-            if (!_config.ExtraFolders.Contains(target, StringComparer.OrdinalIgnoreCase))
+            if (!_config.ExtraFolders.Contains(target, StringComparer.OrdinalIgnoreCase)
+                && !added.Contains(target, StringComparer.OrdinalIgnoreCase))
             {
-                _config.ExtraFolders.Add(target);
                 added.Add(target);
             }
         }
 
         if (added.Count > 0)
         {
-            SavePickerOwnedConfig();
+            var addedCopy = added.ToList();
+            UpdatePickerOwnedConfig(cfg =>
+            {
+                cfg.ExtraFolders ??= [];
+                foreach (string folder in addedCopy)
+                {
+                    if (!cfg.ExtraFolders.Contains(folder, StringComparer.OrdinalIgnoreCase))
+                    {
+                        cfg.ExtraFolders.Add(folder);
+                    }
+                }
+            });
             ShowToast($"Added {added.Count} folder(s) from drag-and-drop", 2000);
             RescanFolders();
         }
@@ -988,19 +999,20 @@ _ = StartScanAsync();
         }
 
         string path = _items[_selected].Path;
-        int index = _config.Excluded.FindIndex(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
-        if (index >= 0)
+        bool shouldExclude = !_config.IsExcluded(path);
+        UpdatePickerOwnedConfig(cfg =>
         {
-            _config.Excluded.RemoveAt(index);
-            ShowToast("Back in the auto-change rotation");
-        }
-        else
-        {
-            _config.Excluded.Add(path);
-            ShowToast("Hidden from Next and auto-change  (X to undo)", 2000);
-        }
-
-        SavePickerOwnedConfig();
+            cfg.Excluded ??= [];
+            cfg.Excluded.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            if (shouldExclude)
+            {
+                cfg.Excluded.Add(path);
+            }
+        });
+        ShowToast(shouldExclude
+            ? "Hidden from Next and auto-change  (X to undo)"
+            : "Back in the auto-change rotation",
+            shouldExclude ? 2000 : 1500);
         UpdateStatus();
     }
 
@@ -1053,13 +1065,14 @@ _ = StartScanAsync();
         bool SamePath(string p) => string.Equals(p, item.Path, StringComparison.OrdinalIgnoreCase);
         _allItems.RemoveAll(i => SamePath(i.Path));
         _items.RemoveAll(i => SamePath(i.Path));
-        if (_favorites.Remove(item.Path))
+        _favorites.Remove(item.Path);
+        UpdatePickerOwnedConfig(cfg =>
         {
-            _config.Favorites = _favorites.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
-        }
-
-        _config.Excluded.RemoveAll(SamePath);
-        SavePickerOwnedConfig();
+            cfg.Favorites ??= [];
+            cfg.Favorites.RemoveAll(SamePath);
+            cfg.Excluded ??= [];
+            cfg.Excluded.RemoveAll(SamePath);
+        });
 
         _selected = Math.Clamp(_selected, 0, Math.Max(0, _items.Count - 1));
         SetScrollImmediate(_selected);
@@ -1210,20 +1223,32 @@ _ = StartScanAsync();
         }
 
         WallpaperItem item = _items[_selected];
+        bool addedFavorite;
         if (_favorites.Remove(item.Path))
         {
+            addedFavorite = false;
             ShowToast("Favorite removed");
         }
         else
         {
             _favorites.Add(item.Path);
+            addedFavorite = true;
             ShowToast("Added to favorites \u2665");
         }
 
-        _config.Favorites = _favorites
-            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        SavePickerOwnedConfig();
+        UpdatePickerOwnedConfig(cfg =>
+        {
+            var set = new HashSet<string>(cfg.Favorites ?? [], StringComparer.OrdinalIgnoreCase);
+            if (addedFavorite)
+            {
+                set.Add(item.Path);
+            }
+            else
+            {
+                set.Remove(item.Path);
+            }
+            cfg.Favorites = set.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToList();
+        });
 
         if (_favOnly)
         {
@@ -1240,8 +1265,8 @@ _ = StartScanAsync();
     {
         string[] modes = { "fill", "fit", "stretch", "center", "tile" };
         int index = Array.IndexOf(modes, _config.FitMode);
-        _config.FitMode = modes[(index + 1) % modes.Length];
-        SavePickerOwnedConfig();
+        string nextFit = modes[(index + 1) % modes.Length];
+        UpdatePickerOwnedConfig(cfg => cfg.FitMode = nextFit);
         ShowToast($"Fit mode: {_config.FitMode}");
         UpdateStatus();
     }
@@ -1263,19 +1288,18 @@ _ = StartScanAsync();
         return new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
     }
 
-    /// <summary>Persists only picker-owned fields atomically so concurrent daemon changes are never clobbered.</summary>
-    private void SavePickerOwnedConfig()
+    /// <summary>
+    /// Applies a picker-owned mutation both to the in-memory config and atomically to the
+    /// latest on-disk config inside <see cref="JsonStore{T}.Update"/>'s cross-process mutex,
+    /// so concurrent daemon/settings writes are never overwritten.
+    /// </summary>
+    private void UpdatePickerOwnedConfig(Action<AppConfig> applyPickerChange)
     {
+        applyPickerChange(_config);
         _configStore.Update(disk =>
         {
             disk.EnsureDefaults();
-            disk.RootFolder = _config.RootFolder;
-            disk.ExtraFolders = [.. (_config.ExtraFolders ?? [])];
-            disk.Favorites = [.. (_config.Favorites ?? [])];
-            disk.LastApplied = _config.LastApplied;
-            disk.FitMode = _config.FitMode;
-            disk.Excluded = [.. (_config.Excluded ?? [])];
-            disk.Collections = [.. (_config.Collections ?? [])];
+            applyPickerChange(disk);
             return disk;
         });
     }
@@ -1294,42 +1318,49 @@ _ = StartScanAsync();
 
         WallpaperItem item = _items[_selected];
         var store = new JsonStore<Dictionary<string, List<string>>>(AppPaths.CollectionsFile);
-        var collections = store.Load() ?? new Dictionary<string, List<string>>();
+        bool removed = false;
+        List<string> updatedNames = [];
 
-        bool nowIn = collections.TryGetValue(collectionName, out var paths)
-            && paths.Contains(item.Path, StringComparer.OrdinalIgnoreCase);
-
-        if (nowIn)
+        bool saved = store.Update(collections =>
         {
-            if (collections.TryGetValue(collectionName, out var collPaths))
+            collections ??= new Dictionary<string, List<string>>();
+            if (collections.TryGetValue(collectionName, out var paths)
+                && paths.Contains(item.Path, StringComparer.OrdinalIgnoreCase))
             {
-                collPaths.Remove(item.Path);
-                if (collPaths.Count == 0)
+                paths.RemoveAll(p => string.Equals(p, item.Path, StringComparison.OrdinalIgnoreCase));
+                if (paths.Count == 0)
                 {
                     collections.Remove(collectionName);
                 }
+                removed = true;
             }
-            ShowToast($"Removed from '{collectionName}'");
-        }
-        else
-        {
-            if (!collections.TryGetValue(collectionName, out var newPaths))
+            else
             {
-                newPaths = [];
-                collections[collectionName] = newPaths;
+                if (!collections.TryGetValue(collectionName, out var newPaths))
+                {
+                    newPaths = [];
+                    collections[collectionName] = newPaths;
+                }
+                newPaths.Add(item.Path);
+                removed = false;
             }
-            newPaths.Add(item.Path);
-            ShowToast($"Added to '{collectionName}'");
+
+            updatedNames = collections.Keys
+                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return collections;
+        });
+
+        if (!saved)
+        {
+            ShowToast("Could not update collection", 2000);
+            return;
         }
 
-        store.Save(collections);
+        ShowToast(removed ? $"Removed from '{collectionName}'" : $"Added to '{collectionName}'");
 
-        // Sync config.Collections list.
-        _config.Collections = collections
-            .Keys
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        SavePickerOwnedConfig();
+        // Sync only config.Collections under the config mutex.
+        UpdatePickerOwnedConfig(cfg => cfg.Collections = [.. updatedNames]);
     }
 
     /// <summary>Opens the collection overlay for the centered wallpaper.</summary>
@@ -1492,9 +1523,8 @@ _ = StartScanAsync();
             toast = _targetMonitor is not null ? "Wallpaper set on all screens \u2713" : "Wallpaper set \u2713";
         }
 
-        _config.LastApplied = item.Path;
         AppliedPath = item.Path;
-        SavePickerOwnedConfig();
+        UpdatePickerOwnedConfig(cfg => cfg.LastApplied = item.Path);
         ShowToast(toast, 1200);
 
         _metaStore.TryGet(item.Key, out ThumbMeta? meta);
@@ -1624,9 +1654,12 @@ _ = StartScanAsync();
             Topmost = wasTopmost;
         }
 
-        _config.RootFolder = _folder;
-        _config.LastApplied = "";
-        SavePickerOwnedConfig();
+        string selectedFolder = _folder;
+        UpdatePickerOwnedConfig(cfg =>
+        {
+            cfg.RootFolder = selectedFolder;
+            cfg.LastApplied = "";
+        });
 
         _favOnly = false;
         _allItems = new List<WallpaperItem>();
@@ -1770,6 +1803,8 @@ private void Window_Loaded(object sender, RoutedEventArgs e)
     private void Window_Closed(object? sender, EventArgs e)
     {
         _closing = true;
+        // Every picker edit merges its own fields atomically via UpdatePickerOwnedConfig,
+        // so Window_Closed intentionally never overwrites config.json with a stale snapshot.
         _thumbCache.ThumbCompleted -= OnThumbCompleted;
         _thumbCache.Dispose();
         _metaStore.Flush();

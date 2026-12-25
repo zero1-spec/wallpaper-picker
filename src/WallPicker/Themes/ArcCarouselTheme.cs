@@ -11,6 +11,7 @@ public sealed class ArcCarouselTheme : IWallpaperTheme
 {
     private readonly JsonStore<AppConfig> _configStore;
     private MainWindow? _window;
+    private bool _confirmed;
 
     public ArcCarouselTheme()
         : this(new JsonStore<AppConfig>(AppPaths.ConfigFile))
@@ -30,12 +31,14 @@ public sealed class ArcCarouselTheme : IWallpaperTheme
 
     public void Show(AppConfig config, string folder, Action<string> onWallpaperSelected)
     {
+        _confirmed = false;
         var window = new MainWindow(_configStore, config, folder);
         _window = window;
         window.Closed += (_, _) =>
         {
             string? applied = window.AppliedPath;
-            if (!string.IsNullOrWhiteSpace(applied))
+            _confirmed = !string.IsNullOrWhiteSpace(applied);
+            if (_confirmed && !string.IsNullOrWhiteSpace(applied))
             {
                 WallpaperSelected?.Invoke(applied);
             }
@@ -46,6 +49,7 @@ public sealed class ArcCarouselTheme : IWallpaperTheme
 
     public void Hide()
     {
+        _confirmed = false;
         _window?.Close();
         _window = null;
     }

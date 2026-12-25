@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -41,6 +42,7 @@ internal sealed class MainWindow : Window
     private readonly bool _pauseOnFullscreen;
     private readonly bool _pauseOnBatterySaver;
     private DispatcherTimer? _pauseTimer;
+    private System.Windows.Forms.NotifyIcon? _trayIcon;
     private bool _paused;
     private IntPtr _hwnd;
     private bool _pinBottom;
@@ -89,9 +91,11 @@ internal sealed class MainWindow : Window
         Width = 800;
         Height = 450;
 
+        Uri videoUri = ResolveVideoUri(videoPath);
+
         _media = new MediaElement
         {
-            Source = new Uri(videoPath, UriKind.Absolute),
+            Source = videoUri,
             IsMuted = muted,
             Volume = volume,
             LoadedBehavior = MediaState.Manual,
@@ -131,8 +135,33 @@ internal sealed class MainWindow : Window
             await AttachToDesktopAsync();
         };
 
-        Closed += (_, _) => _pauseTimer?.Stop();
+        Closed += (_, _) =>
+        {
+            _pauseTimer?.Stop();
+            DisposeTrayIcon();
+        };
         StartPauseMonitor();
+    }
+
+    private static Uri ResolveVideoUri(string videoPath)
+    {
+        if (string.IsNullOrWhiteSpace(videoPath))
+        {
+            throw new ArgumentException("Video path is empty.", nameof(videoPath));
+        }
+
+        string fullPath = Path.GetFullPath(videoPath);
+        if (!File.Exists(fullPath))
+        {
+            throw new FileNotFoundException($"Video file not found: '{fullPath}'.", fullPath);
+        }
+
+        if (!Uri.TryCreate(fullPath, UriKind.Absolute, out Uri? uri) || !uri.IsFile)
+        {
+            throw new ArgumentException($"Invalid video path: '{fullPath}'.", nameof(videoPath));
+        }
+
+        return uri;
     }
 
     /// <summary>Starts the 2-second smart-pause monitor (only when a pause option is enabled).</summary>
@@ -277,17 +306,25 @@ internal sealed class MainWindow : Window
     {
         SimpleLogger.Info("Live wallpaper: ===== --toplevel-test: topmost borderless window, no SetParent, 5s =====");
 
-        var b = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
-        try
+        var primary = System.Windows.Forms.Screen.PrimaryScreen;
+        if (primary is not null)
         {
-            var dpi = VisualTreeHelper.GetDpi(this);
-            if (dpi.DpiScaleX > 0 && dpi.DpiScaleY > 0)
+            var b = primary.Bounds;
+            try
             {
-                Width = b.Width / dpi.DpiScaleX;
-                Height = b.Height / dpi.DpiScaleY;
+                var dpi = VisualTreeHelper.GetDpi(this);
+                if (dpi.DpiScaleX > 0 && dpi.DpiScaleY > 0)
+                {
+                    Width = b.Width / dpi.DpiScaleX;
+                    Height = b.Height / dpi.DpiScaleY;
+                }
             }
+            catch { /* ignore */ }
         }
-        catch { /* ignore */ }
+        else
+        {
+            SimpleLogger.Warn("--toplevel-test: no primary screen detected; keeping default size");
+        }
         Left = 0;
         Top = 0;
         Topmost = true;
@@ -367,9 +404,16 @@ internal sealed class MainWindow : Window
             }
 
             // Size to the primary monitor's full bounds in physical pixels (per-monitor DPI aware).
-            var bounds = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
-            var width = (int)bounds.Width;
-            var height = (int)bounds.Height;
+            var primary = System.Windows.Forms.Screen.PrimaryScreen;
+            if (primary is null)
+            {
+                reason = "No primary screen detected";
+                return false;
+            }
+
+            var bounds = primary.Bounds;
+            var width = bounds.Width;
+            var height = bounds.Height;
             if (!SetWindowPos(_hwnd, HWND_BOTTOM, bounds.Left, bounds.Top, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED))
             {
                 reason = $"SetWindowPos failed (error {Marshal.GetLastWin32Error()})";
@@ -615,7 +659,13 @@ internal sealed class MainWindow : Window
     {
         try
         {
-            var bounds = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
+            var primary = System.Windows.Forms.Screen.PrimaryScreen;
+            if (primary is null)
+            {
+                return null;
+            }
+
+            var bounds = primary.Bounds;
             int w = bounds.Width, h = bounds.Height;
             var pts = new (int x, int y)[]
             {
@@ -791,19 +841,17 @@ internal sealed class MainWindow : Window
 
     private void DumpTopLevelAndProgman()
     {
-        SimpleLogger.Info("Live wallpaper: ===== top-level windows (class | hwnd | visible | title) =====");
-        EnumWindows((h, _) =>
-        {
-            SimpleLogger.Info($"  TOP {ClassOf(h),-26} {h,-18} vis={IsWindowVisible(h)} \"{TitleOf(h)}\"");
-            return true;
-        }, IntPtr.Zero);
-
         var progman = FindWindow("Progman", null);
         if (progman == IntPtr.Zero)
         {
             SimpleLogger.Warn("Live wallpaper: Progman not found for child dump");
             return;
         }
+
+        GetWindowRect(progman, out var pr);
+        SimpleLogger.Info(
+            $"Live wallpaper: Progman {ClassOf(progman)} {progman} vis={IsWindowVisible(progman)} " +
+            $"rect=({pr.Left},{pr.Top},{pr.Right - pr.Left}x{pr.Bottom - pr.Top})");
 
         SimpleLogger.Info("Live wallpaper: ===== Progman descendants (class | hwnd | visible | rect | parent) =====");
         var index = 0;
@@ -830,15 +878,17 @@ internal sealed class MainWindow : Window
         timer.Tick += (_, _) =>
         {
             timer.Stop();
+            DisposeTrayIcon();
             System.Windows.Application.Current.Shutdown();
         };
         timer.Start();
     }
 
-    private static void ShowTrayNotification()
+    private void ShowTrayNotification()
     {
         try
         {
+            DisposeTrayIcon();
             var tray = new System.Windows.Forms.NotifyIcon
             {
                 Icon = System.Drawing.SystemIcons.Information,
@@ -848,11 +898,35 @@ internal sealed class MainWindow : Window
             tray.BalloonTipTitle = "Live wallpaper could not start";
             tray.BalloonTipText = "WallVideo could not attach to the desktop on this Windows build, so the static wallpaper is unchanged.";
             tray.BalloonTipIcon = System.Windows.Forms.ToolTipIcon.Warning;
+            _trayIcon = tray;
             tray.ShowBalloonTip(8000);
         }
         catch (Exception ex)
         {
+            DisposeTrayIcon();
             SimpleLogger.Error("Live wallpaper: failed to show tray notification", ex);
+        }
+    }
+
+    private void DisposeTrayIcon()
+    {
+        if (_trayIcon is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _trayIcon.Visible = false;
+            _trayIcon.Dispose();
+        }
+        catch
+        {
+            // Ignore disposal errors during shutdown.
+        }
+        finally
+        {
+            _trayIcon = null;
         }
     }
 
@@ -880,16 +954,6 @@ internal sealed class MainWindow : Window
             return GetClassName(hwnd, sb, sb.Capacity) > 0 ? sb.ToString() : "<unknown>";
         }
         catch { return "<error>"; }
-    }
-
-    private static string TitleOf(IntPtr hwnd)
-    {
-        try
-        {
-            var sb = new StringBuilder(256);
-            return GetWindowText(hwnd, sb, sb.Capacity) > 0 ? sb.ToString() : "";
-        }
-        catch { return ""; }
     }
 
     private static int GetBuildNumber()
@@ -926,16 +990,10 @@ internal sealed class MainWindow : Window
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll")]
-    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
-
-    [DllImport("user32.dll")]
     private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc callback, IntPtr lParam);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -184,7 +184,7 @@ internal sealed class SettingsForm : Form
     private TabPage BuildGeneralTab()
     {
         _wallhavenCategoryBox.Items.AddRange(new object[] { "general", "anime", "general+anime", "all" });
-        _wallhavenSortingBox.Items.AddRange(new object[] { "toplist", "random", "views", "favorites" });
+        _wallhavenSortingBox.Items.AddRange(new object[] { "toplist", "random", "views", "favorites", "date_added" });
         _wallhavenEnabled.CheckedChanged += (_, _) => UpdateWallhavenEnabledState();
         _wallhavenFetchNowButton.Click += async (_, _) =>
         {
@@ -195,15 +195,20 @@ internal sealed class SettingsForm : Form
                 string status = _wallhaven is not null
                     ? await _wallhaven.FetchNowAsync()
                     : "Wallpaper source is unavailable.";
+                if (IsDisposed || Disposing) return;
                 _wallhavenStatusLabel.Text = status;
             }
             catch (Exception ex)
             {
+                if (IsDisposed || Disposing) return;
                 _wallhavenStatusLabel.Text = $"Error: {ex.Message}";
             }
             finally
             {
-                _wallhavenFetchNowButton.Enabled = _wallhavenEnabled.Checked;
+                if (!IsDisposed && !Disposing)
+                {
+                    _wallhavenFetchNowButton.Enabled = _wallhavenEnabled.Checked;
+                }
             }
         };
 
@@ -420,6 +425,7 @@ internal sealed class SettingsForm : Form
         try
         {
             WeatherService.CityResult? city = await WeatherService.ResolveCityAsync(query);
+            if (IsDisposed || Disposing) return;
             if (city is null)
             {
                 _weatherResolvedLabel.Text = $"No match for '{query}'.";
@@ -433,11 +439,15 @@ internal sealed class SettingsForm : Form
         }
         catch (Exception ex)
         {
+            if (IsDisposed || Disposing) return;
             Warn($"Could not resolve city:\n{ex.Message}");
         }
         finally
         {
-            _weatherResolveButton.Enabled = _weatherEnabled.Checked;
+            if (!IsDisposed && !Disposing)
+            {
+                _weatherResolveButton.Enabled = _weatherEnabled.Checked;
+            }
         }
     }
 
@@ -734,7 +744,7 @@ internal sealed class SettingsForm : Form
         _wallhavenQueryBox.Text = _draft.WallhavenQuery;
         int categoryIndex = Array.IndexOf(new[] { "general", "anime", "general+anime", "all" }, _draft.WallhavenCategory);
         _wallhavenCategoryBox.SelectedIndex = categoryIndex >= 0 ? categoryIndex : 0;
-        int sortingIndex = Array.IndexOf(new[] { "toplist", "random", "views", "favorites" }, _draft.WallhavenSorting);
+        int sortingIndex = Array.IndexOf(new[] { "toplist", "random", "views", "favorites", "date_added" }, _draft.WallhavenSorting);
         _wallhavenSortingBox.SelectedIndex = sortingIndex >= 0 ? sortingIndex : 0;
         UpdateWallhavenEnabledState();
 
@@ -768,74 +778,24 @@ internal sealed class SettingsForm : Form
             return;
         }
 
-        _draft.StartWithWindows = _startWithWindows.Checked;
-        _draft.AutoChangeEnabled = _autoChangeEnabled.Checked;
-        _draft.AutoChangeIntervalMinutes = (int)_intervalBox.Value;
-        _draft.NextMode = _nextModeBox.SelectedIndex == 1
-            ? AppConfig.NextModeSequential
-            : AppConfig.NextModeRandom;
-        _draft.PauseOnFullscreen = _pauseOnFullscreen.Checked;
-        _draft.PauseOnBatterySaver = _pauseOnBatterySaver.Checked;
-        _draft.DailyWallpaperEnabled = _dailyWallpaper.Checked;
-        _draft.AutoCheckUpdates = _autoCheckUpdates.Checked;
-
-        _draft.RootFolder = root;
-        _draft.IncludeBuiltInWallpapers = _includeBuiltIn.Checked;
-        _draft.ExtraFolders = _extraFoldersList.Items.Cast<string>().ToList();
-        _draft.ActiveCollection = _activeCollectionBox.SelectedItem as string is { } selectedCollection && selectedCollection != "All wallpapers"
-            ? selectedCollection
-            : "";
-        _draft.DayNightEnabled = _dayNightEnabled.Checked;
-        _draft.DayFolder = day;
-        _draft.NightFolder = night;
-        _draft.NightStartHour = _nightStart.Value.Hour;
-        _draft.NightStartMinute = _nightStart.Value.Minute;
-        _draft.NightEndHour = _nightEnd.Value.Hour;
-        _draft.NightEndMinute = _nightEnd.Value.Minute;
-
-        _draft.MonitorMode = _differentPerScreen.Checked ? AppConfig.MonitorModePerMonitor : AppConfig.MonitorModeSame;
-        _draft.FitMode = FitModes[Math.Max(0, _fitModeBox.SelectedIndex)];
-        _draft.SyncAccentColor = _syncAccentColor.Checked;
-        _draft.ThemeFollowsWallpaper = _themeFollowsWallpaper.Checked;
-
-        // Theme selection
-        if (_themeBox.SelectedIndex >= 0 && _themeBox.SelectedIndex < ThemeRegistry.Descriptors.Count)
+        var configStore = new JsonStore<AppConfig>(AppPaths.ConfigFile);
+        AppConfig? merged = null;
+        bool saved = configStore.Update(disk =>
         {
-            _draft.ActiveWallpaperTheme = ThemeRegistry.Descriptors[_themeBox.SelectedIndex].Id;
+            disk.EnsureDefaults();
+            ApplySettingsOwnedFields(disk);
+            disk.EnsureDefaults();
+            merged = disk.Clone();
+            return disk;
+        });
+
+        if (!saved || merged is null)
+        {
+            Warn("Could not save settings to config.json. Please try again.");
+            return;
         }
 
-        _draft.LiveWallpaperEnabled = _liveEnabled.Checked;
-        _draft.LiveWallpaperPath = _livePathBox.Text.Trim();
-        _draft.LiveWallpaperMuted = _liveMuted.Checked;
-        _draft.LiveWallpaperVolume = (double)_liveVolume.Value / 100.0;
-        _draft.LiveWallpaperPauseOnFullscreen = _livePauseFullscreen.Checked;
-        _draft.LiveWallpaperPauseOnBatterySaver = _livePauseBattery.Checked;
-
-        _draft.WeatherEnabled = _weatherEnabled.Checked;
-        _draft.WeatherMode = _weatherModeBox.SelectedIndex == 1 ? AppConfig.WeatherModeWeatherAndTime : AppConfig.WeatherModeWeatherOnly;
-        _draft.WeatherCity = _weatherCityBox.Text.Trim();
-        _draft.WeatherLatitude = _weatherLat;
-        _draft.WeatherLongitude = _weatherLon;
-        _draft.WeatherFolders = new Dictionary<string, string>
-        {
-            ["Clear"] = _weatherClearBox.Text.Trim(),
-            ["Cloudy"] = _weatherCloudyBox.Text.Trim(),
-            ["Rain"] = _weatherRainBox.Text.Trim(),
-            ["Snow"] = _weatherSnowBox.Text.Trim(),
-            ["Storm"] = _weatherStormBox.Text.Trim(),
-        };
-
-        _draft.WallhavenEnabled = _wallhavenEnabled.Checked;
-        _draft.WallhavenQuery = _wallhavenQueryBox.Text.Trim();
-        _draft.WallhavenCategory = _wallhavenCategoryBox.SelectedItem as string ?? "general";
-        _draft.WallhavenSorting = _wallhavenSortingBox.SelectedItem as string ?? "toplist";
-
-        _draft.Hotkeys[AppConfig.ActionOpenPicker] = _openPickerBox.Spec.Clone();
-        _draft.Hotkeys[AppConfig.ActionNextWallpaper] = _nextBox.Spec.Clone();
-        _draft.Hotkeys[AppConfig.ActionPreviousWallpaper] = _previousBox.Spec.Clone();
-        _draft.Hotkeys[AppConfig.ActionTogglePause] = _togglePauseBox.Spec.Clone();
-
-        var failures = _apply(_draft);
+        var failures = _apply(merged);
         if (failures.Count > 0)
         {
             var lines = failures.Select(f => $"- {ActionLabels.GetValueOrDefault(f.Action, f.Action)}: {f.Spec}");
@@ -851,6 +811,83 @@ internal sealed class SettingsForm : Form
         }
 
         Close();
+    }
+
+    /// <summary>
+    /// Writes only settings-dialog-owned fields onto <paramref name="target"/> so
+    /// concurrent picker, tray, or background-service updates are never overwritten.
+    /// </summary>
+    private void ApplySettingsOwnedFields(AppConfig target)
+    {
+        target.StartWithWindows = _startWithWindows.Checked;
+        target.AutoChangeEnabled = _autoChangeEnabled.Checked;
+        target.AutoChangeIntervalMinutes = (int)_intervalBox.Value;
+        target.NextMode = _nextModeBox.SelectedIndex == 1
+            ? AppConfig.NextModeSequential
+            : AppConfig.NextModeRandom;
+        target.PauseOnFullscreen = _pauseOnFullscreen.Checked;
+        target.PauseOnBatterySaver = _pauseOnBatterySaver.Checked;
+        target.DailyWallpaperEnabled = _dailyWallpaper.Checked;
+        target.AutoCheckUpdates = _autoCheckUpdates.Checked;
+
+        target.RootFolder = _rootFolderBox.Text.Trim();
+        target.IncludeBuiltInWallpapers = _includeBuiltIn.Checked;
+        target.ExtraFolders = _extraFoldersList.Items.Cast<string>().ToList();
+        target.ActiveCollection = _activeCollectionBox.SelectedItem as string is { } selectedCollection && selectedCollection != "All wallpapers"
+            ? selectedCollection
+            : "";
+        target.DayNightEnabled = _dayNightEnabled.Checked;
+        target.DayFolder = _dayFolderBox.Text.Trim();
+        target.NightFolder = _nightFolderBox.Text.Trim();
+        target.NightStartHour = _nightStart.Value.Hour;
+        target.NightStartMinute = _nightStart.Value.Minute;
+        target.NightEndHour = _nightEnd.Value.Hour;
+        target.NightEndMinute = _nightEnd.Value.Minute;
+        if (ExcludedCleared)
+        {
+            target.Excluded = [];
+        }
+
+        target.MonitorMode = _differentPerScreen.Checked ? AppConfig.MonitorModePerMonitor : AppConfig.MonitorModeSame;
+        target.FitMode = FitModes[Math.Max(0, _fitModeBox.SelectedIndex)];
+        target.SyncAccentColor = _syncAccentColor.Checked;
+        target.ThemeFollowsWallpaper = _themeFollowsWallpaper.Checked;
+
+        // Theme selection
+        if (_themeBox.SelectedIndex >= 0 && _themeBox.SelectedIndex < ThemeRegistry.Descriptors.Count)
+        {
+            target.ActiveWallpaperTheme = ThemeRegistry.Descriptors[_themeBox.SelectedIndex].Id;
+        }
+
+        target.LiveWallpaperEnabled = _liveEnabled.Checked;
+        target.LiveWallpaperPath = _livePathBox.Text.Trim();
+        target.LiveWallpaperMuted = _liveMuted.Checked;
+        target.LiveWallpaperVolume = (double)_liveVolume.Value / 100.0;
+        target.LiveWallpaperPauseOnFullscreen = _livePauseFullscreen.Checked;
+        target.LiveWallpaperPauseOnBatterySaver = _livePauseBattery.Checked;
+
+        target.WeatherEnabled = _weatherEnabled.Checked;
+        target.WeatherMode = _weatherModeBox.SelectedIndex == 1 ? AppConfig.WeatherModeWeatherAndTime : AppConfig.WeatherModeWeatherOnly;
+        target.WeatherCity = _weatherCityBox.Text.Trim();
+        target.WeatherLatitude = _weatherLat;
+        target.WeatherLongitude = _weatherLon;
+        target.WeatherFolders ??= AppConfig.DefaultWeatherFolders();
+        target.WeatherFolders["Clear"] = _weatherClearBox.Text.Trim();
+        target.WeatherFolders["Cloudy"] = _weatherCloudyBox.Text.Trim();
+        target.WeatherFolders["Rain"] = _weatherRainBox.Text.Trim();
+        target.WeatherFolders["Snow"] = _weatherSnowBox.Text.Trim();
+        target.WeatherFolders["Storm"] = _weatherStormBox.Text.Trim();
+
+        target.WallhavenEnabled = _wallhavenEnabled.Checked;
+        target.WallhavenQuery = _wallhavenQueryBox.Text.Trim();
+        target.WallhavenCategory = _wallhavenCategoryBox.SelectedItem as string ?? "general";
+        target.WallhavenSorting = _wallhavenSortingBox.SelectedItem as string ?? "toplist";
+
+        target.Hotkeys ??= AppConfig.DefaultHotkeys();
+        target.Hotkeys[AppConfig.ActionOpenPicker] = _openPickerBox.Spec.Clone();
+        target.Hotkeys[AppConfig.ActionNextWallpaper] = _nextBox.Spec.Clone();
+        target.Hotkeys[AppConfig.ActionPreviousWallpaper] = _previousBox.Spec.Clone();
+        target.Hotkeys[AppConfig.ActionTogglePause] = _togglePauseBox.Spec.Clone();
     }
 
     private void Warn(string text)

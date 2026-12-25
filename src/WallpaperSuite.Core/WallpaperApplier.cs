@@ -443,7 +443,7 @@ public static class WallpaperApplier
             key.SetValue("AccentColor", abgr, RegistryValueKind.DWord);
             key.SetValue("ColorizationColor", argb, RegistryValueKind.DWord);
 
-            _ = SendNotifyMessageW(HWND_BROADCAST, WM_DWMCOLORIZATIONCOLORCHANGED, new IntPtr(argb), new IntPtr(1));
+            _ = SendNotifyMessageW(HWND_BROADCAST, WM_DWMCOLORIZATIONCOLORCHANGED, new IntPtr((long)unchecked((uint)argb)), new IntPtr(1));
 
             SimpleLogger.Info($"Applied accent color #{c}");
             return true;
